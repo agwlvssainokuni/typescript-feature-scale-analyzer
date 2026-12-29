@@ -57,3 +57,6 @@ features:
     description: 利用者の管理
     units:
       - src/features/useradmin/UserAdminPage.tsx#UserAdminPage
+# わざとどの機能にも割り当てないルート（src/main.tsx の、アプリ全体を描く * のルート）
+ignoredRoutes:
+  - path: "*"

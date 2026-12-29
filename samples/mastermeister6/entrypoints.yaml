@@ -3,6 +3,7 @@
 # - 解析の対象ルート：<mastermeister6>/frontend（fsa analyze の --project-root）。
 # - 出どころ：src/app/routes.tsx のルート定義（画面 22 件）。
 # - 画面の枠（Shell・SignedIn と、/admin の AdminOnly）と、どの機能のものでもない * の NotFoundPage・CrashPage は起点にしない（未到達に入る）。
+#   パスのある /admin と * は ignoredRoutes に書き、割り当て忘れの警告から外す。
 schemaVersion: "1.0"
 features:
   - featureId: auth
@@ -72,3 +73,7 @@ features:
     description: 外観の管理
     routes:
       - path: /admin/appearance
+# わざとどの機能にも割り当てないルート（画面の枠と、見つからないときの画面）
+ignoredRoutes:
+  - path: /admin
+  - path: "*"
