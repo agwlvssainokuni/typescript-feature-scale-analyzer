@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "../src/compiler/compiler.ts";
 import { scanProject } from "../src/scan/project.ts";
 import { parseExcludePatterns } from "../src/scan/exclude.ts";
 import { readSource } from "../src/measure/lines.ts";
@@ -192,7 +192,7 @@ function outcomeAt(ctx: AnalysisContext, flow: FlowIndex, file: string, line: nu
       call = n;
       return;
     }
-    ts.forEachChild(n, visit);
+    n.forEachChild(visit);
   };
   visit(sf);
   assert.ok(call, `${file}:${line} に呼び出しがありません`);

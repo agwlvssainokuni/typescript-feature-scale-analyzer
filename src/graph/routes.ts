@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "../compiler/compiler.ts";
 import { compareStrings } from "../scan/project.ts";
 import { lineOfPosition } from "../measure/lines.ts";
 import { nodeKey } from "../measure/units.ts";
@@ -113,7 +113,7 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
           if (!ts.isPropertyAssignment(prop)) continue;
           const name = propertyName(prop.name);
           const value = stripParens(prop.initializer);
-          if (name === "path" && ts.isStringLiteralLike(value)) routePath = value.text;
+          if (name === "path" && ts.isStringLiteralLikeNode(value)) routePath = value.text;
           else if (name === "index" && value.kind === ts.SyntaxKind.TrueKeyword) index = true;
           else if (name === "element") element = excludeElement(prop.initializer);
           else if (name === "children" && ts.isArrayLiteralExpression(value)) children = value;
@@ -141,7 +141,7 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
         const pathAttr = attr(child, "path");
         const init = pathAttr?.initializer;
         if (init && ts.isStringLiteral(init)) routePath = init.text;
-        else if (init && ts.isJsxExpression(init) && init.expression && ts.isStringLiteralLike(init.expression)) routePath = init.expression.text;
+        else if (init && ts.isJsxExpression(init) && init.expression && ts.isStringLiteralLikeNode(init.expression)) routePath = init.expression.text;
         const indexAttr = attr(child, "index");
         const index =
           indexAttr !== undefined &&
@@ -164,9 +164,9 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
       } else if (ts.isJsxElement(node) && tagText(node.openingElement.tagName) === "Routes") {
         readJsxRoutes(node.children, "");
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
-    ts.forEachChild(sf, visit);
+    sf.forEachChild(visit);
   }
 
   routes.sort((a, b) => compareStrings(a.path, b.path) || compareStrings(a.relativePath, b.relativePath) || a.line - b.line);

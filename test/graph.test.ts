@@ -7,9 +7,9 @@ import { scanProject } from "../src/scan/project.ts";
 import { readSource } from "../src/measure/lines.ts";
 import { measureFile } from "../src/measure/units.ts";
 import { buildCallGraph, createAnalysisContext } from "../src/graph/callGraph.ts";
+import { closeCompilerApi, openProgram } from "../src/compiler/compiler.ts";
 import { joinRoutePath, normalizeRoutePath, readRoutes } from "../src/graph/routes.ts";
 import { computeReach } from "../src/reach/reach.ts";
-import { InternalError } from "../src/core/errors.ts";
 
 const TSCONFIG = JSON.stringify({
   compilerOptions: { jsx: "preserve", strict: true, target: "es2022", module: "esnext", moduleResolution: "bundler" },
@@ -227,7 +227,7 @@ function listFiles(dir: string, prefix = ""): string[] {
   return out.sort();
 }
 
-test("tsconfig.json の plugins を読み込まず、出力のファイルを作らず、ホストの writeFile は内部エラーになる（NFR4、指摘 R-03）", () => {
+test("tsconfig.json の plugins を読み込まず、出力のファイルを作らず、コンパイラの書き込みは内部エラーになる（NFR4、指摘 R-03）", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fsa-"));
   try {
     const marker = path.join(dir, "PLUGIN_LOADED");
@@ -271,15 +271,44 @@ test("tsconfig.json の plugins を読み込まず、出力のファイルを作
     assert.equal(fs.existsSync(marker), false);
     assert.deepEqual(listFiles(dir), before);
 
-    // ホストの writeFile が呼ばれたら内部エラーになり、ファイルはできない
-    assert.throws(
-      () => ctx.host.writeFile(path.join(dir, "dist", "a.js"), "x", false),
-      (e: unknown) => e instanceof InternalError && /emit is not allowed/.test(e.message),
-    );
+    // noEmit を外して出力させても、書き込みは内部エラーになり、ファイルはできない
+    ctx.dispose();
+    const emitting = openProgram(scanned.programFiles, { ...scanned.compilerOptions, noEmit: false }, []);
+    assert.equal(emitting.program.getCompilerOptions().noEmit, false);
+    assert.throws(() => emitting.program.emit(), /emit is not allowed/);
     assert.deepEqual(listFiles(dir), before);
   } finally {
+    closeCompilerApi();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("tsconfig.json の baseUrl だけに頼る取り込みも、paths との組み合わせも、これまでどおり解決する", () => {
+  const files = {
+    "src/lib/util.ts": "export const util = () => 1;\n",
+    "src/@/shadow.ts": "export const shadow = () => 1;\n",
+    "src/a.ts": [
+      'import { util } from "lib/util";',
+      'import { util as viaPaths } from "@/lib/util";',
+      'import { shadow } from "@/shadow";',
+      "export const a = () => util();",
+      "export const b = () => viaPaths();",
+      "export const c = () => shadow();",
+      "",
+    ].join("\n"),
+  };
+  const edges = (compilerOptions: Record<string, unknown>): string[][] => {
+    const config = { compilerOptions: { module: "esnext", moduleResolution: "bundler", ...compilerOptions }, include: ["src"] };
+    const { graph } = analyze({ ...files, "tsconfig.json": JSON.stringify(config) });
+    return graph.callSites.map((c) => [c.callerSignature, c.calleeSignature]);
+  };
+  const util = "src/lib/util.ts#util";
+  const shadow = "src/@/shadow.ts#shadow";
+  assert.deepEqual(edges({ baseUrl: "./src" }), [["src/a.ts#a", util], ["src/a.ts#c", shadow]]);
+  // paths の置き換え先は baseUrl からの相対。paths に当たった取り込みは、見つからなくても baseUrl の下を探さない。
+  assert.deepEqual(edges({ baseUrl: "./src", paths: { "@/*": ["./*"] } }), [["src/a.ts#a", util], ["src/a.ts#b", util]]);
+  // baseUrl がなければ、paths に当たらない取り込みは解決しない。
+  assert.deepEqual(edges({ paths: { "@/*": ["./src/*"] } }), [["src/a.ts#b", util]]);
 });
 
 test("パスの正規化と結合（FR5.1・FR5.2）", () => {

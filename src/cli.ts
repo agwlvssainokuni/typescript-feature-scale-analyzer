@@ -175,6 +175,7 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
 
     // ② 到達解析
     const graph = buildCallGraph(ctx, routeTable.excludedNodeKeys);
+    ctx.dispose();
     const unitSignatures = new Set(measurements.flatMap((m) => m.units.map((u) => u.signature)));
     const reach = computeReach(definition.features, routeTable.routes, graph.callSites, unitSignatures, excludedFiles);
     const runDir = createRunDirectory(path.resolve(env.cwd, outputDir), { now: () => startedAt, randomBytes: env.randomBytes });

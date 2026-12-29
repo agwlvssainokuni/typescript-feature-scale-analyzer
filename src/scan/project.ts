@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "../compiler/compiler.ts";
 import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
 import { applyExcludes } from "./exclude.ts";
@@ -78,11 +78,12 @@ export function scanProject(projectRoot: string, excludes: readonly ExcludePatte
     ]);
   }
 
-  const read = ts.readConfigFile(configPath, ts.sys.readFile);
+  const api = ts.compilerApi();
+  const read = api.readConfigFile(configPath);
   if (read.error) {
     throw new InputError([diagnosticToIssue(read.error)]);
   }
-  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, rootDir, undefined, configPath);
+  const parsed = api.parseJsonConfigFileContent(read.config, { configFileName: configPath });
   // 18003：対象のファイルが 1 つもない。誤りにせず、0 件として続ける。
   const errors = parsed.errors.filter((d) => d.code !== 18003);
   if (errors.length > 0) {
@@ -111,19 +112,17 @@ export function scanProject(projectRoot: string, excludes: readonly ExcludePatte
   const keptFiles = files.filter((f) => !excluded.has(f.relativePath));
 
   // 出力（emit）はしないので、出力に関わる設定はプログラムを組み立てる前に消しておく。
-  const compilerOptions: ts.CompilerOptions = { ...parsed.options, noEmit: true };
+  const compilerOptions: ts.CompilerOptions = { ...ts.replaceBaseUrl(parsed.options), noEmit: true };
   delete compilerOptions.plugins;
   return { rootDir, files: keptFiles, compilerOptions, programFiles: [...parsed.fileNames], excludedFiles, excludeMatches: matches };
 }
 
 function diagnosticToIssue(d: ts.Diagnostic): InputIssue {
   const issue: InputIssue = {
-    reason: `tsconfig.json を読めません：${ts.flattenDiagnosticMessageText(d.messageText, " ")}`,
+    reason: `tsconfig.json を読めません：${ts.flattenDiagnosticMessage(d, " ")}`,
     file: "tsconfig.json",
     fix: "tsconfig.json の書き方を直してください。",
   };
-  if (d.file && d.start !== undefined) {
-    issue.line = d.file.getLineAndCharacterOfPosition(d.start).line + 1;
-  }
+  if (d.startPosition) issue.line = d.startPosition.line + 1;
   return issue;
 }

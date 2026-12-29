@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import ts from "typescript";
+import * as ts from "../compiler/compiler.ts";
 import { InternalError } from "../core/errors.ts";
 
 export type LineClass = "CODE" | "COMMENT" | "BLANK";
@@ -99,14 +99,6 @@ export function lineOfPosition(lines: PhysicalLines, pos: number): number {
   return lo + 1;
 }
 
-export function scriptKindOf(relativePath: string): ts.ScriptKind {
-  return relativePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-}
-
-export function createSourceFile(relativePath: string, text: string): ts.SourceFile {
-  return ts.createSourceFile(relativePath, text, ts.ScriptTarget.Latest, true, scriptKindOf(relativePath));
-}
-
 function isJSDocKind(kind: ts.SyntaxKind): boolean {
   return kind >= ts.SyntaxKind.FirstJSDocNode && kind <= ts.SyntaxKind.LastJSDocNode;
 }
@@ -180,10 +172,12 @@ export interface FileLineProfile {
   lineClasses: LineClass[];
   totals: LineCounts;
   sourceFile: ts.SourceFile;
+  /** 最初の構文解析の誤りの文。なければ undefined。 */
+  parseError: string | undefined;
 }
 
 export function profileFile(relativePath: string, decoded: DecodedSource): FileLineProfile {
-  const sf = createSourceFile(relativePath, decoded.text);
+  const { sourceFile: sf, parseError } = ts.parseSource(relativePath, decoded.text);
   const lines = splitPhysicalLines(decoded.text);
   const lineClasses = classifyLines(decoded.text, lines, commentMask(sf));
   const totals = totalsOf(lineClasses);
@@ -199,5 +193,6 @@ export function profileFile(relativePath: string, decoded: DecodedSource): FileL
     lineClasses,
     totals,
     sourceFile: sf,
+    parseError,
   };
 }

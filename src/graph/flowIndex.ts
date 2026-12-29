@@ -1,5 +1,5 @@
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "../compiler/compiler.ts";
 import { nodeKey } from "../measure/units.ts";
 import type { AnalysisContext } from "./callGraph.ts";
 
@@ -64,12 +64,12 @@ export interface FlowResult {
 /** 受け口を指しうる宣言（値の参照から先へたどる）。 */
 function isSlotDeclaration(d: ts.Node): boolean {
   return (
-    ts.isParameter(d) ||
+    ts.isParameterDeclaration(d) ||
     ts.isBindingElement(d) ||
     ts.isVariableDeclaration(d) ||
     ts.isPropertyDeclaration(d) ||
-    ts.isPropertySignature(d) ||
-    ts.isMethodSignature(d) ||
+    ts.isPropertySignatureDeclaration(d) ||
+    ts.isMethodSignatureDeclaration(d) ||
     ts.isPropertyAssignment(d) ||
     ts.isShorthandPropertyAssignment(d)
   );
@@ -81,7 +81,7 @@ function normalizeFileName(fileName: string): string {
 
 export function stripExpression(e: ts.Expression): ts.Expression {
   let x = e;
-  while (ts.isParenthesizedExpression(x) || ts.isNonNullExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x) || ts.isTypeAssertionExpression(x)) {
+  while (ts.isParenthesizedExpression(x) || ts.isNonNullExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x) || ts.isTypeAssertion(x)) {
     x = x.expression;
   }
   return x;
@@ -189,7 +189,7 @@ export class FlowIndex {
     if ((this.ctx.checker.getTypeAtLocation(callee).flags & ts.TypeFlags.Any) !== 0) return false;
     let s = this.ctx.checker.getSymbolAtLocation(nameNode);
     if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = this.ctx.checker.getAliasedSymbol(s);
-    const decls = s?.declarations ?? [];
+    const decls = ts.declarationsOf(s);
     return decls.length > 0 && decls.every((d) => !this.isSourceDeclaration(d));
   }
 
@@ -210,7 +210,7 @@ export class FlowIndex {
       if ((checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0) return false;
       let s = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e);
       if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = checker.getAliasedSymbol(s);
-      const decls = s?.declarations ?? [];
+      const decls = ts.declarationsOf(s);
       return decls.length > 0 && decls.every((d) => !this.isSourceDeclaration(d));
     }
     return false;
@@ -228,10 +228,10 @@ export class FlowIndex {
   memberDeclarations(type: ts.Type | undefined, name: string): ts.Declaration[] {
     if (!type) return [];
     const out: ts.Declaration[] = [];
-    const types = type.isUnion() ? type.types : [type];
+    const types = ts.isUnionType(type) ? type.getTypes() : [type];
     for (const t of types) {
       const p = t.getProperty(name);
-      for (const d of p?.declarations ?? []) if (!out.includes(d)) out.push(d);
+      for (const d of ts.declarationsOf(p)) if (!out.includes(d)) out.push(d);
     }
     return out;
   }
@@ -395,7 +395,7 @@ export class FlowIndex {
   private evaluateSymbol(symbol: ts.Symbol | undefined, via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
     let s = symbol;
     if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = this.ctx.checker.getAliasedSymbol(s);
-    const decls = s?.declarations ?? [];
+    const decls = ts.declarationsOf(s);
     if (decls.length === 0) {
       res.unknown = true;
       return;
@@ -448,7 +448,7 @@ export class FlowIndex {
     if (!nameNode) return undefined;
     let s = this.ctx.checker.getSymbolAtLocation(nameNode);
     if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = this.ctx.checker.getAliasedSymbol(s);
-    for (const d of s?.declarations ?? []) {
+    for (const d of ts.declarationsOf(s)) {
       if (this.targetRelativePath(d.getSourceFile()) === undefined) continue;
       if ((ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && d.body) return d;
       if (ts.isVariableDeclaration(d) && d.initializer) {
@@ -469,13 +469,13 @@ export class FlowIndex {
   implementationsOf(member: ts.Declaration): ts.Node[] {
     const parent = member.parent;
     if (!(ts.isClassDeclaration(parent) || ts.isClassExpression(parent) || ts.isInterfaceDeclaration(parent))) return [];
-    const name = propertyNameText((member as ts.NamedDeclaration).name as ts.PropertyName | undefined);
+    const name = propertyNameText((member as ts.Declaration & { name?: ts.PropertyName }).name);
     const key = this.slotKey(parent);
     if (name === undefined || key === undefined) return [];
     const out: ts.Node[] = [];
     for (const cls of this.descendantsByType.get(key) ?? []) {
       const type = this.instanceTypeOf(cls);
-      for (const d of type?.getProperty(name)?.declarations ?? []) {
+      for (const d of ts.declarationsOf(type?.getProperty(name))) {
         let impl: ts.Node | undefined;
         if (ts.isMethodDeclaration(d) && d.body && !hasStatic(d)) impl = d;
         else if (ts.isPropertyDeclaration(d) && d.initializer && !hasStatic(d)) {
@@ -514,7 +514,7 @@ export class FlowIndex {
   }
 
   private addToSymbol(symbol: ts.Symbol | undefined, value: ts.Node, relativePath: string, sf: ts.SourceFile): void {
-    for (const d of symbol?.declarations ?? []) this.add(d, value, relativePath, sf);
+    for (const d of ts.declarationsOf(symbol)) this.add(d, value, relativePath, sf);
   }
 
   /** 展開（JSX の {...x}、オブジェクトの {...x}）の各メンバーを、受け側の型の同じ名前のメンバーへ流し込む。 */
@@ -536,19 +536,19 @@ export class FlowIndex {
       } catch {
         // 型チェッカーの例外はその節の流れ込みだけをあきらめる（推測で流れを作らない。FR1.6）。
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
-    ts.forEachChild(sf, visit);
+    sf.forEachChild(visit);
   }
 
-  private indexNode(node: ts.Node, rel: string, sf: ts.SourceFile, checker: ts.TypeChecker): void {
+  private indexNode(node: ts.Node, rel: string, sf: ts.SourceFile, checker: ts.Checker): void {
     // 実引数から仮引数へ（rest の仮引数には、その位置から後のすべて。展開の実引数は出どころ不明として流す）。
     if ((ts.isCallExpression(node) && node.expression.kind !== ts.SyntaxKind.ImportKeyword) || ts.isNewExpression(node)) {
-      const args = node.arguments ?? ts.factory.createNodeArray<ts.Expression>();
+      const args = node.arguments ?? [];
       if (args.length > 0) {
         const sig = checker.getResolvedSignature(node);
-        const decl = sig?.declaration;
-        if (decl && !ts.isJSDocSignature(decl)) {
+        const decl = sig?.declaration?.resolve();
+        if (decl && ts.isFunctionLike(decl) && !ts.isJSDocSignature(decl)) {
           for (const params of this.parameterLists(decl)) this.indexArguments(args, params, rel, sf);
         }
       }
@@ -559,11 +559,11 @@ export class FlowIndex {
       const value = init === undefined ? undefined : ts.isJsxExpression(init) ? init.expression : init;
       const name = ts.isIdentifier(node.name) ? node.name.text : undefined;
       if (value && name !== undefined) {
-        const props = checker.getContextualType(node.parent);
+        const props = checker.getContextualType(node.parent as ts.JsxAttributes);
         for (const d of this.memberDeclarations(props, name)) this.add(d, value, rel, sf);
       }
     } else if (ts.isJsxSpreadAttribute(node)) {
-      this.addSpread(checker.getContextualType(node.parent), node.expression, rel, sf);
+      this.addSpread(checker.getContextualType(node.parent as ts.JsxAttributes), node.expression, rel, sf);
     } else if (ts.isObjectLiteralExpression(node)) {
       // オブジェクトのリテラルのプロパティから、文脈の型の同じ名前のメンバーへ。
       const ctype = checker.getContextualType(node);
@@ -585,9 +585,9 @@ export class FlowIndex {
       if (node.initializer && ts.isIdentifier(node.name)) this.add(node, node.initializer, rel, sf);
       // 配列の分割代入の要素（入れ子を含む）は、いちばん外側の初期値の式を流れ込む値の候補にする（BR1.3）。
       if (node.initializer && ts.isArrayBindingPattern(node.name)) this.collectArrayElements(node.name, node.initializer, rel, sf);
-    } else if (ts.isBindingElement(node) || ts.isParameter(node)) {
+    } else if (ts.isBindingElement(node) || ts.isParameterDeclaration(node)) {
       // 分割代入の要素・仮引数の既定の値。
-      if (node.initializer && ts.isIdentifier(node.name)) this.add(node, node.initializer, rel, sf);
+      if (node.initializer && node.name && ts.isIdentifier(node.name)) this.add(node, node.initializer, rel, sf);
     } else if (ts.isPropertyDeclaration(node)) {
       // クラスのプロパティの初期値。
       if (node.initializer) this.add(node, node.initializer, rel, sf);
@@ -614,7 +614,7 @@ export class FlowIndex {
   /** 配列の分割代入の要素を集める（入れ子の配列の要素を含む。残余要素とオブジェクトの分割代入の要素は集めない）。 */
   private collectArrayElements(pattern: ts.ArrayBindingPattern, source: ts.Expression, relativePath: string, sf: ts.SourceFile): void {
     for (const el of pattern.elements) {
-      if (!ts.isBindingElement(el)) continue; // 穴（`[, b]` の空き）
+      if (!ts.isBindingElement(el) || !el.name) continue; // 穴（`[, b]` の空き。名前のない要素になる）
       if (ts.isArrayBindingPattern(el.name)) {
         this.collectArrayElements(el.name, source, relativePath, sf);
       } else if (ts.isIdentifier(el.name) && !el.dotDotDotToken) {
@@ -644,14 +644,14 @@ export class FlowIndex {
     const lists = [decl.parameters];
     if ((ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) && decl.body === undefined && decl.name) {
       const sym = this.ctx.checker.getSymbolAtLocation(decl.name);
-      for (const d of sym?.declarations ?? []) {
+      for (const d of ts.declarationsOf(sym)) {
         if ((ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && d.body !== undefined) lists.push(d.parameters);
       }
     }
     return lists;
   }
 
-  private indexArguments(args: ts.NodeArray<ts.Expression>, params: ts.NodeArray<ts.ParameterDeclaration>, rel: string, sf: ts.SourceFile): void {
+  private indexArguments(args: readonly ts.Expression[], params: ts.NodeArray<ts.ParameterDeclaration>, rel: string, sf: ts.SourceFile): void {
     if (params.length === 0) return;
     const last = params.length - 1;
     const restIndex = params[last]!.dotDotDotToken ? last : -1;
@@ -672,9 +672,9 @@ export class FlowIndex {
     const walk = (decl: ClassLike | ts.InterfaceDeclaration): void => {
       for (const clause of decl.heritageClauses ?? []) {
         for (const t of clause.types) {
-          let sym = checker.getSymbolAtLocation(t.expression);
+          let sym = checker.getSymbolAtLocation(ts.isTypeReferenceNode(t) ? t.typeName : t.expression);
           if (sym && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym);
-          for (const d of sym?.declarations ?? []) {
+          for (const d of ts.declarationsOf(sym)) {
             if (!(ts.isClassDeclaration(d) || ts.isClassExpression(d) || ts.isInterfaceDeclaration(d)) || seen.has(d)) continue;
             const key = this.slotKey(d);
             // 外部の依存の型（React.Component など）からは先へたどらない。
@@ -695,7 +695,7 @@ export class FlowIndex {
 type Enqueue = (key: string, via: number, ret: number) => void;
 
 function hasStatic(n: ts.Node): boolean {
-  return ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+  return ts.canHaveModifiers(n) && (n.getModifiers() ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
 }
 
 /** 既知の包み（useCallback・memo・forwardRef、React. を付けたもの）の呼び出し先か。 */

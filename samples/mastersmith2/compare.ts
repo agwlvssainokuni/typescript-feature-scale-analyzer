@@ -2,6 +2,9 @@
 /**
  * 前後の比べの補助スクリプト（外部から来た値の数え直しと未解決の全件 FR3.1〜FR3.4、BR3.1〜BR3.3）。
  *
+ * 注意：前の版（b3a09f9）は TypeScript 6 の API を使うので、このスクリプトは TypeScript 7 へ移る前の版（77bca25 まで）を
+ * 取り出して動かす。TypeScript 7 の版では動かない。
+ *
  * 使い方：
  *   git worktree add .fsa-baseline b3a09f9        # 前の版（コード生成を始める前のコミット）を取り出す（.fsa-baseline/ は Git の対象外）
  *   node samples/mastersmith2/compare.ts <対象ルート> <エントリポイント定義> [--baseline-dir <前の版のディレクトリ>]

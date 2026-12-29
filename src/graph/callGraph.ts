@@ -1,10 +1,10 @@
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "../compiler/compiler.ts";
 import { sanitize } from "../core/display.ts";
 import { InternalError } from "../core/errors.ts";
 import { compareStrings } from "../scan/project.ts";
 import type { ScannedProject } from "../scan/project.ts";
-import { createSourceFile, lineOfPosition, scriptKindOf } from "../measure/lines.ts";
+import { lineOfPosition } from "../measure/lines.ts";
 import { nodeKey } from "../measure/units.ts";
 import type { ClassInfo, FileMeasurement, Unit } from "../measure/units.ts";
 import { FLOW_MAX_CANDIDATES, FlowIndex } from "./flowIndex.ts";
@@ -79,9 +79,9 @@ export type Resolution =
 /** 型チェッカーと、宣言から単位を引く索引。 */
 export interface AnalysisContext {
   program: ts.Program;
-  /** プログラムのホスト。writeFile は呼ばれたら内部エラーにする（NFR4。出力しないことをテストで確かめるために公開する）。 */
-  host: ts.CompilerHost;
-  checker: ts.TypeChecker;
+  checker: ts.Checker;
+  /** コンパイラの側のプログラムを手放す。解析が終わったら呼ぶ。 */
+  dispose: () => void;
   /** 解析できたファイルの、プログラムの中の構文木（相対パスの辞書順）。 */
   sourceFiles: { relativePath: string; sourceFile: ts.SourceFile; measurement: FileMeasurement }[];
   unitByDeclaration: Map<string, Unit>;
@@ -114,21 +114,8 @@ export function createAnalysisContext(scanned: ScannedProject, measurements: rea
   for (const file of scanned.excludedFiles ?? []) excludedRelativeByFileName.set(normalizeFileName(file.absolutePath), file.relativePath);
 
   const options: ts.CompilerOptions = { ...scanned.compilerOptions, noEmit: true };
-  const host = ts.createCompilerHost(options, true);
-  const baseGetSourceFile = host.getSourceFile.bind(host);
-  host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
-    const m = byFileName.get(normalizeFileName(fileName));
-    if (m) {
-      return ts.createSourceFile(fileName, m.profile.text, languageVersionOrOptions, true, scriptKindOf(m.relativePath));
-    }
-    return baseGetSourceFile(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
-  };
-  host.writeFile = () => {
-    throw new InternalError("emit is not allowed");
-  };
-
-  const program = ts.createProgram({ rootNames: scanned.programFiles, options, host });
-  const checker = program.getTypeChecker();
+  const overlay = [...byFileName].map(([fileName, m]) => [fileName, m.profile.text] as const);
+  const { program, checker, dispose } = ts.openProgram(scanned.programFiles, options, overlay);
 
   const unitByDeclaration = new Map<string, Unit>();
   const classByDeclaration = new Map<string, ClassInfo>();
@@ -138,13 +125,12 @@ export function createAnalysisContext(scanned: ScannedProject, measurements: rea
     for (const u of m.units) for (const k of u.declarationKeys) unitByDeclaration.set(k, u);
     for (const c of m.classes) classByDeclaration.set(c.declarationKey, c);
     const abs = scanned.files.find((f) => f.relativePath === m.relativePath)!.absolutePath;
-    let sf = program.getSourceFile(abs) ?? program.getSourceFile(normalizeFileName(abs));
-    // tsconfig.json の対象でありながらプログラムに入らないことはないが、念のため構文木だけは作る。
-    sf ??= createSourceFile(m.relativePath, m.profile.text);
+    // tsconfig.json の対象でありながらプログラムに入らないことはないが、念のため計測の構文木で補う。
+    const sf = program.getSourceFile(normalizeFileName(abs)) ?? m.profile.sourceFile;
     sourceFiles.push({ relativePath: m.relativePath, sourceFile: sf, measurement: m });
   }
   sourceFiles.sort((a, b) => compareStrings(a.relativePath, b.relativePath));
-  return { program, host, checker, sourceFiles, unitByDeclaration, classByDeclaration, relativeByFileName, excludedRelativeByFileName };
+  return { program, checker, dispose, sourceFiles, unitByDeclaration, classByDeclaration, relativeByFileName, excludedRelativeByFileName };
 }
 
 function stripParens(e: ts.Expression): ts.Expression {
@@ -157,10 +143,10 @@ function stripParens(e: ts.Expression): ts.Expression {
 
 function isBodilessFunctionLike(decl: ts.Declaration): boolean {
   if (
-    ts.isMethodSignature(decl) ||
+    ts.isMethodSignatureDeclaration(decl) ||
     ts.isCallSignatureDeclaration(decl) ||
     ts.isConstructSignatureDeclaration(decl) ||
-    ts.isPropertySignature(decl)
+    ts.isPropertySignatureDeclaration(decl)
   ) {
     return true;
   }
@@ -201,7 +187,7 @@ export class Resolver {
   private isUnresolvedImport(symbol: ts.Symbol): boolean {
     if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return false;
     const target = this.ctx.checker.getAliasedSymbol(symbol);
-    return !target.declarations || target.declarations.length === 0;
+    return target.declarations.length === 0;
   }
 
   private symbolAt(node: ts.Node): ts.Symbol | undefined {
@@ -223,7 +209,7 @@ export class Resolver {
       if (member && mode !== "CALL") return { kind: "UNIT", unit: member };
       return { kind: "EXTERNAL" };
     }
-    if (isBodilessFunctionLike(decl) || (ts.canHaveModifiers(decl) && (ts.getModifiers(decl) ?? []).some((m) => m.kind === ts.SyntaxKind.AbstractKeyword || m.kind === ts.SyntaxKind.DeclareKeyword))) {
+    if (isBodilessFunctionLike(decl) || (ts.canHaveModifiers(decl) && (decl.getModifiers() ?? []).some((m) => m.kind === ts.SyntaxKind.AbstractKeyword || m.kind === ts.SyntaxKind.DeclareKeyword))) {
       return { kind: "NO_IMPLEMENTATION" };
     }
     // ソースの中でも単位でないもの（引数・局所の関数・オブジェクトの中の関数など）は外部の呼び出しとする。
@@ -255,7 +241,7 @@ export class Resolver {
       if (ts.isFunctionExpression(e) || ts.isArrowFunction(e) || ts.isClassExpression(e)) return { kind: "EXTERNAL" };
       if (ts.isElementAccessExpression(e)) {
         const arg = stripParens(e.argumentExpression);
-        if (!ts.isStringLiteralLike(arg) && !ts.isNumericLiteral(arg)) return { kind: "UNRESOLVED", reason: "DYNAMIC" };
+        if (!ts.isStringLiteralLikeNode(arg) && !ts.isNumericLiteral(arg)) return { kind: "UNRESOLVED", reason: "DYNAMIC" };
       }
       const root = rootIdentifier(e);
       if (root) {
@@ -268,7 +254,7 @@ export class Resolver {
           ? e.argumentExpression
           : e;
       const symbol = this.symbolAt(nameNode);
-      const decls = symbol?.declarations ?? [];
+      const decls = ts.declarationsOf(symbol);
       const byDecl = decls.length > 0 ? this.fromDeclarations(decls, mode) : undefined;
       // 実装へ広げる（BR1.1）：宣言が単位に当たるかの判定の後、型が any かの判定の前に置く。
       // 受け口の宣言があれば、値の型が any でも値の流れで集める。本体のある親のメソッドは、上書きする子があれば広げる。
@@ -292,25 +278,25 @@ export class Resolver {
     const flow = this.flow!;
     // プロジェクトのソース（対象のファイルか除外したファイル）の宣言だけを広げる（外部の依存の中は範囲外）。
     if (flow.slotKey(decl) === undefined) return undefined;
-    if (ts.isPropertySignature(decl) || ts.isMethodSignature(decl)) {
+    if (ts.isPropertySignatureDeclaration(decl) || ts.isMethodSignatureDeclaration(decl)) {
       if (ts.isInterfaceDeclaration(decl.parent)) return "INTERFACE_MEMBER";
       if (ts.isTypeLiteralNode(decl.parent)) return "TYPE_MEMBER";
       return undefined;
     }
     if (ts.isMethodDeclaration(decl) && (ts.isClassDeclaration(decl.parent) || ts.isClassExpression(decl.parent))) {
-      const mods = ts.getModifiers(decl) ?? [];
+      const mods = decl.getModifiers() ?? [];
       if (mods.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return undefined;
       const abstract = mods.some((m) => m.kind === ts.SyntaxKind.AbstractKeyword);
-      const ambient = (ts.getModifiers(decl.parent) ?? []).some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
+      const ambient = (decl.parent.getModifiers() ?? []).some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
       if (decl.body === undefined) return abstract || ambient ? "ABSTRACT_METHOD" : undefined;
       // 本体のあるメソッド：ソースに上書きする子があるときだけ広げる。
       if (!flow.hasDescendants(decl.parent)) return undefined;
       return flow.implementationsOf(decl).some((impl) => impl !== decl) ? "OVERRIDDEN_METHOD" : undefined;
     }
-    if (ts.isParameter(decl) || ts.isBindingElement(decl) || ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl)) {
+    if (ts.isParameterDeclaration(decl) || ts.isBindingElement(decl) || ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl)) {
       // 単位に当たる変数（`const f = () => {}`）は今までどおり。
       if (this.declTarget(decl, mode).kind === "UNIT") return undefined;
-      if (!ts.isIdentifier(decl.name)) return undefined;
+      if (!decl.name || !ts.isIdentifier(decl.name)) return undefined;
       // 外部の依存の型のメンバーだけを受け口に持つ分割代入の要素は、今までどおり外部とする（外部の中は範囲外）。
       if (ts.isBindingElement(decl)) {
         const { keys, external } = flow.slotKeysOf(decl);
@@ -422,7 +408,7 @@ export class Resolver {
       if (ts.isJsxNamespacedName(callee as ts.Node)) return undefined;
       const e = stripParens(callee as ts.Expression);
       const symbol = this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e);
-      for (const d of symbol?.declarations ?? []) {
+      for (const d of ts.declarationsOf(symbol)) {
         const rel = this.ctx.excludedRelativeByFileName.get(normalizeFileName(d.getSourceFile().fileName));
         if (rel !== undefined) return rel;
       }
@@ -438,8 +424,9 @@ export class Resolver {
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return undefined;
     try {
       const symbol = this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e);
-      if (!symbol?.declarations || symbol.declarations.length === 0) return undefined;
-      const r = this.fromDeclarations(symbol.declarations, "CALL");
+      const decls = ts.declarationsOf(symbol);
+      if (decls.length === 0) return undefined;
+      const r = this.fromDeclarations(decls, "CALL");
       return r.kind === "UNIT" ? r.unit : undefined;
     } catch {
       return undefined;
@@ -552,9 +539,9 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
           reference(caller, node.initializer.expression);
         }
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
-    ts.forEachChild(sf, visit);
+    sf.forEachChild(visit);
   }
 
   callSites.sort(

@@ -1,4 +1,4 @@
-import ts from "typescript";
+import * as ts from "../compiler/compiler.ts";
 import { InternalError } from "../core/errors.ts";
 import { compareStrings } from "../scan/project.ts";
 import { addCounts, increment, lineOfPosition, profileFile, zeroCounts } from "./lines.ts";
@@ -116,7 +116,7 @@ function memberName(name: ts.PropertyName, sf: ts.SourceFile): string {
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
-  return ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === kind);
+  return ts.canHaveModifiers(node) && (node.getModifiers() ?? []).some((m) => m.kind === kind);
 }
 
 interface PendingUnit {
@@ -228,19 +228,11 @@ function collectUnits(sf: ts.SourceFile): { pending: PendingUnit[]; classes: Col
   return { pending, classes };
 }
 
-/** 構文解析の誤り（parseDiagnostics）の最初の文。なければ undefined。 */
-function firstParseError(sf: ts.SourceFile): string | undefined {
-  const diags = (sf as unknown as { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [];
-  if (diags.length === 0) return undefined;
-  const text = ts.flattenDiagnosticMessageText(diags[0]!.messageText, " ");
-  return text.split(/\r\n|\r|\n/)[0];
-}
-
 /** ファイルを計測する（①）：行の分類、単位、行の帰属。 */
 export function measureFile(relativePath: string, decoded: DecodedSource): FileMeasurement {
   const profile = profileFile(relativePath, decoded);
   const totals = profile.totals;
-  const parseError = firstParseError(profile.sourceFile);
+  const parseError = profile.parseError;
   if (parseError !== undefined) {
     // 解析不可：すべての行を単位の外とし、単位を記録しない（FR3.7）。
     return {
