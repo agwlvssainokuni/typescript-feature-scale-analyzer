@@ -21,8 +21,12 @@ import { compareStrings } from "../scan/project.ts";
 import type { LineCounts } from "../measure/lines.ts";
 import type { ParseStatus } from "../measure/units.ts";
 
-export type Bucket = "UNREACHED" | "UNATTRIBUTED" | "UNPARSED";
-export const BUCKETS: readonly Bucket[] = ["UNREACHED", "UNATTRIBUTED", "UNPARSED"];
+/**
+ * 機能に入らない行の枠。NO_UNIT は、単位が 1 つもないファイル（文言・型・定数だけのファイルなど）の行。
+ * 呼び出しをたどって到達を決められないので、どの機能も到達しなかった単位の行（UNREACHED）とは分ける。
+ */
+export type Bucket = "UNREACHED" | "NO_UNIT" | "UNATTRIBUTED" | "UNPARSED";
+export const BUCKETS: readonly Bucket[] = ["UNREACHED", "NO_UNIT", "UNATTRIBUTED", "UNPARSED"];
 export const ALLOCATION_MODE = "EQUAL_REACH";
 
 /** 按分の入力。計測と到達の結果を値として受け取り、構文木などは使わない。 */
@@ -78,7 +82,7 @@ function single(key: LineKey, v: Fraction): FractionTriple {
 
 /**
  * EQUAL_REACH の按分（FR6.1〜FR6.3）。ファイルを相対パスの辞書順に、
- * 解析不可 → 単位 → 単位の外の比率 → 未帰属 の順で行き先を決め、正確な分数で足す。
+ * 解析不可 → 未帰属 → 単位なし → 単位 → 単位の外の比率 の順で行き先を決め、正確な分数で足す。
  */
 export function allocate(input: AllocationInput): AllocationResult {
   const featureIds = [...input.featureIds].sort(compareStrings);
@@ -93,7 +97,7 @@ export function allocate(input: AllocationInput): AllocationResult {
       reachedUnitCount: input.reachedCountByFeature.get(id) ?? 0,
     });
   }
-  const buckets: Record<Bucket, FractionTriple> = { UNREACHED: zeroTriple(), UNATTRIBUTED: zeroTriple(), UNPARSED: zeroTriple() };
+  const buckets: Record<Bucket, FractionTriple> = { UNREACHED: zeroTriple(), NO_UNIT: zeroTriple(), UNATTRIBUTED: zeroTriple(), UNPARSED: zeroTriple() };
   const grandTotals: LineCounts = { code: 0, comment: 0, blank: 0 };
 
   const featureOf = (id: string): FeatureTotals => {
@@ -122,6 +126,13 @@ export function allocate(input: AllocationInput): AllocationResult {
       buckets.UNPARSED = addTriple(buckets.UNPARSED, tripleOf(file.totals));
       continue;
     }
+    buckets.UNATTRIBUTED = addTriple(buckets.UNATTRIBUTED, tripleOf(file.unattributed));
+
+    const units = [...(unitsByFile.get(file.relativePath) ?? [])].sort((a, b) => compareStrings(a.signature, b.signature));
+    if (units.length === 0) {
+      buckets.NO_UNIT = addTriple(buckets.NO_UNIT, tripleOf(file.outside));
+      continue;
+    }
 
     // 単位の行。行き先ごとの合計 S_k を単位の外の比率の元として覚える（鍵は "F:<featureId>" か "B:UNREACHED"）。
     const s = new Map<string, FractionTriple>();
@@ -129,7 +140,6 @@ export function allocate(input: AllocationInput): AllocationResult {
       s.set(k, addTriple(s.get(k) ?? zeroTriple(), t));
     };
     const m = { code: 0, comment: 0, blank: 0 };
-    const units = [...(unitsByFile.get(file.relativePath) ?? [])].sort((a, b) => compareStrings(a.signature, b.signature));
     for (const u of units) {
       for (const k of LINE_KEYS) m[k] += u.inUnit[k];
       const inUnit = tripleOf(u.inUnit);
@@ -164,8 +174,6 @@ export function allocate(input: AllocationInput): AllocationResult {
         else toFeature(target.slice(2), part, "ALLOCATED");
       }
     }
-
-    buckets.UNATTRIBUTED = addTriple(buckets.UNATTRIBUTED, tripleOf(file.unattributed));
   }
 
   for (const f of features.values()) {
@@ -196,7 +204,7 @@ export interface DisplayRoundingNote {
 export interface Reconciliation {
   status: "OK" | "NG";
   grandTotals: LineCounts;
-  /** 機能（featureId の順）、続いて 3 つの枠。 */
+  /** 機能（featureId の順）、続いて枠（BUCKETS の順）。 */
   sumOfTargets: TargetSum[];
   /** 行き先の合計（すべての行き先の和）。 */
   targetsTotal: FractionTriple;

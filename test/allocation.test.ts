@@ -75,14 +75,33 @@ test("単位の外の行は単位の行の比率で分ける（Java 版 11.6 の
   // x.ts：単位の行は X だけ（DIRECT）、単位の外の comment 1 行は code の比率で X へ（ALLOCATED）
   assert.deepEqual(s(x!.direct), ["2", "0", "0"]);
   assert.deepEqual(s(x!.allocated), ["1", "1", "0"]);
-  // UNREACHED：calc.ts の 56/5・3/2・2 と、単位のない only.ts の 2・0・1
-  assert.deepEqual(s(result.buckets.UNREACHED), ["66/5", "3/2", "3"]);
+  // UNREACHED：calc.ts の 56/5・3/2・2。単位のない only.ts の 2・0・1 は、到達の有無を決められないので NO_UNIT に分ける
+  assert.deepEqual(s(result.buckets.UNREACHED), ["56/5", "3/2", "2"]);
+  assert.deepEqual(s(result.buckets.NO_UNIT), ["2", "0", "1"]);
   assert.deepEqual(s(result.buckets.UNATTRIBUTED), ["0", "1", "0"]);
   assert.deepEqual(s(result.buckets.UNPARSED), ["5", "2", "1"]);
   const rec = reconcile(result);
   assert.equal(rec.status, "OK");
   assert.deepEqual(rec.grandTotals, c(26, 7, 6));
   assert.deepEqual(s(rec.diff), ["0", "0", "0"]);
+  assert.deepEqual(rec.sumOfTargets.filter((t) => t.target === "BUCKET").map((t) => t.bucket), ["UNREACHED", "NO_UNIT", "UNATTRIBUTED", "UNPARSED"]);
+});
+
+test("単位なしの枠に入るのは、単位が 1 つもないファイルの行だけ（末尾のコメントは未帰属、使われない単位のあるファイルは未到達）", () => {
+  const result = allocate({
+    featureIds: ["A"],
+    files: [
+      { relativePath: "src/messages.ts", parseStatus: "PARSED", totals: c(8, 3, 1), outside: c(8, 2, 1), unattributed: c(0, 1, 0) },
+      { relativePath: "src/unused.ts", parseStatus: "PARSED", totals: c(5, 1, 0), outside: c(1, 1, 0), unattributed: c(0, 0, 0) },
+    ],
+    units: [{ signature: "src/unused.ts#f", relativePath: "src/unused.ts", inUnit: c(4, 0, 0) }],
+    featuresByUnit: reachMap({}),
+    reachedCountByFeature: new Map(),
+  });
+  assert.deepEqual(s(result.buckets.NO_UNIT), ["8", "2", "1"]);
+  assert.deepEqual(s(result.buckets.UNREACHED), ["5", "1", "0"]);
+  assert.deepEqual(s(result.buckets.UNATTRIBUTED), ["0", "1", "0"]);
+  assert.equal(reconcile(result).status, "OK");
 });
 
 test("按分の結果から 1 行を落とすと NG（FR6.4）", () => {

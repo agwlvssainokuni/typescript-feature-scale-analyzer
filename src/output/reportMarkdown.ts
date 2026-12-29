@@ -49,6 +49,7 @@ export interface ReportModel {
 
 const BUCKET_LABEL: Record<Bucket, string> = {
   UNREACHED: "未到達（UNREACHED）",
+  NO_UNIT: "単位なし（NO_UNIT）",
   UNATTRIBUTED: "未帰属（UNATTRIBUTED）",
   UNPARSED: "解析不可（UNPARSED）",
 };
@@ -98,7 +99,7 @@ export function renderReport(m: ReportModel): string {
 
   // 1. 総量の整合
   push("## 1. 総量の整合", "");
-  push("code・comment・blank のそれぞれで「各機能の合計 ＋ 未到達・未帰属・解析不可の枠 ＝ 全体総量」を、丸める前の正確な分数で確かめます。差がすべて 0 なら OK です。", "");
+  push("code・comment・blank のそれぞれで「各機能の合計 ＋ 未到達・単位なし・未帰属・解析不可の枠 ＝ 全体総量」を、丸める前の正確な分数で確かめます。差がすべて 0 なら OK です。", "");
   push(...header(["行の種類", "全体総量", "行き先の合計", "差", "判定"], ["l", "r", "r", "r", "l"]));
   for (const [key, label] of LINE_ROWS) {
     const d = rec.diff[key];
@@ -164,9 +165,9 @@ export function renderReport(m: ReportModel): string {
     push("");
   }
 
-  // 3. 未到達・未帰属・解析不可の枠
-  push("## 3. 未到達・未帰属・解析不可の枠", "");
-  push("未到達はどの機能も到達しない単位の行とその比率の分の単位の外の行、未帰属はファイル末尾のコメント・空行などどの単位にも単位の外のコードにも属さない行、解析不可は構文解析できなかったファイルのすべての行です。", "");
+  // 3. 未到達・単位なし・未帰属・解析不可の枠
+  push("## 3. 未到達・単位なし・未帰属・解析不可の枠", "");
+  push("未到達はどの機能も到達しない単位の行とその比率の分の単位の外の行、単位なしは単位（関数・クラスのメンバーなど）が 1 つもないファイルの行（文言・型・定数だけのファイルなど。呼び出しからは到達を決められません）、未帰属はファイル末尾のコメント・空行などどの単位にも単位の外のコードにも属さない行、解析不可は構文解析できなかったファイルのすべての行です。", "");
   push(...header(["枠", "code", "comment", "blank", "code（正確な値）", "comment（正確な値）", "blank（正確な値）"], ["l", "r", "r", "r", "r", "r", "r"]));
   for (const b of BUCKETS) {
     const t: FractionTriple = m.allocation.buckets[b];

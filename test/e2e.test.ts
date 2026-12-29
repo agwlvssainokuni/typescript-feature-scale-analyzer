@@ -110,7 +110,7 @@ test("フィクスチャで終了コード 0・総量の整合 OK・report.md �
     const report = new TextDecoder().decode(reportBytes);
     assert.ok(!report.includes("\r"));
     const sections = report.split("\n").filter((l) => l.startsWith("## "));
-    assert.deepEqual(sections, ["## 1. 総量の整合", "## 2. 機能別の規模", "## 3. 未到達・未帰属・解析不可の枠", "## 4. 要確認", "## 5. 算出方法"]);
+    assert.deepEqual(sections, ["## 1. 総量の整合", "## 2. 機能別の規模", "## 3. 未到達・単位なし・未帰属・解析不可の枠", "## 4. 要確認", "## 5. 算出方法"]);
 
     // 内訳（正確な値）の各行で 直接到達 ＋ 按分 ＋ 暗黙 ＝ 規模
     const breakdown = report.split("### 内訳（正確な値）")[1]!.split("## 3.")[0]!;
