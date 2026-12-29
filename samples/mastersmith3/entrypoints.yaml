@@ -73,3 +73,9 @@ features:
 ignoredRoutes:
   - path: /admin
   - path: "*"
+# 計測から外すファイル（対象ルートからの相対パス）
+excludes:
+  - e2e/**
+  - vite.config.ts
+  - playwright.config.ts
+  - src/test/**
