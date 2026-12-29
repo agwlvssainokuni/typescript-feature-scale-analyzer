@@ -354,6 +354,34 @@ test("--exclude に当たったファイルは計測と全体総量から外れ�
   }
 });
 
+test("定義の excludes は --exclude と同じ結果になり、両方に書けば合わせて外す（同じパターンは 1 度だけ数える）", () => {
+  const defDir = fs.mkdtempSync(path.join(os.tmpdir(), "fsa-"));
+  const defPath = path.join(defDir, "entrypoints.yaml");
+  fs.writeFileSync(defPath, `${fs.readFileSync(ENTRYPOINTS, "utf8")}excludes:\n  - src/lib/legacy.ts\n  - nope/**\n`);
+  const withDefinition = (outDir: string): string[] => ["analyze", "--project-root", FIXTURE, "--entrypoints", defPath, "--output-dir", outDir];
+  const results = (r: Run): unknown[] =>
+    ["reconciliation.json", "unresolved.json"].map((f) => {
+      const json = JSON.parse(fs.readFileSync(path.join(runDirOf(r), "result", f), "utf8"));
+      delete json.runId;
+      return json;
+    });
+  const option = run((outDir) => [...analyzeArgs(outDir), "--exclude", "src/lib/legacy.ts"]);
+  const definition = run(withDefinition);
+  const both = run((outDir) => [...withDefinition(outDir), "--exclude", "src/components/Layout.tsx", "--exclude", "src/lib/legacy.ts"]);
+  try {
+    for (const r of [option, definition, both]) assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(results(definition), results(option));
+    assert.equal(definition.stderr, "警告：除外のパターン nope/** に当たるファイルがありません（綴りの誤りの疑いがあります。解析は続けます）。\n");
+    assert.match(definition.stdout, /^①規模計測が終わりました（ファイル 11 件、単位 \d+ 件、除外 1 件）$/m);
+    assert.match(both.stdout, /^①規模計測が終わりました（ファイル 10 件、単位 12 件、除外 2 件）$/m);
+    const method = fs.readFileSync(path.join(runDirOf(both), "report.md"), "utf8").split("## 5. 算出方法")[1]!;
+    assert.match(method, /\n {2}- `src\/lib\/legacy\.ts`（定義）：1 件\n {2}- `nope\/\*\*`（定義）：0 件（警告.*\n {2}- `src\/components\/Layout\.tsx`（--exclude）：1 件\n- ツールの版/);
+  } finally {
+    for (const r of [option, definition, both]) cleanup(r);
+    fs.rmSync(defDir, { recursive: true, force: true });
+  }
+});
+
 test("--exclude の書き方の誤りは終了コード 1 で、直し方を示し、出力先に何も作らない（FR2.2）", () => {
   const r = run((outDir) => [...analyzeArgs(outDir), "--exclude", "e2e/**", "--exclude", "src/[ab].ts", "--exclude", "./src/**"]);
   try {
@@ -375,7 +403,7 @@ test("起点（ルートの element の部品）が除外したファイルに�
     assert.equal(r.stdout, "");
     assert.match(
       r.stderr,
-      /入力の誤り：機能 ORDERS の起点のパス \/orders のルートの element が、除外したファイル src\/pages\/OrdersPage\.tsx にあります\n {2}行：6\n {2}項目：ORDERS\.routes\n {2}直し方：--exclude のパターンを見直して/,
+      /入力の誤り：機能 ORDERS の起点のパス \/orders のルートの element が、除外したファイル src\/pages\/OrdersPage\.tsx にあります\n {2}行：6\n {2}項目：ORDERS\.routes\n {2}直し方：除外のパターン（定義の excludes と --exclude）を見直して/,
     );
     assert.doesNotMatch(r.stderr, /CUSTOMERS/);
     assert.equal(fs.existsSync(r.outDir), false);
@@ -391,8 +419,8 @@ test("report.md の算出方法に除外のパターンと当たった数・当�
     assert.equal(r.stderr, "警告：除外のパターン nope/** に当たるファイルがありません（綴りの誤りの疑いがあります。解析は続けます）。\n");
     const report = fs.readFileSync(path.join(runDirOf(r), "report.md"), "utf8");
     const method = report.split("## 5. 算出方法")[1]!;
-    assert.match(method, /- 除外のパターン（--exclude、書いた順）：/);
-    assert.match(method, /\n {2}- `src\/lib\/legacy\.ts`：1 件\n {2}- `nope\/\*\*`：0 件（警告：除外のパターン nope\/\*\* に当たるファイルがありません/);
+    assert.match(method, /- 除外のパターン（定義の excludes と --exclude を、この順に書いた順）：/);
+    assert.match(method, /\n {2}- `src\/lib\/legacy\.ts`（--exclude）：1 件\n {2}- `nope\/\*\*`（--exclude）：0 件（警告：除外のパターン nope\/\*\* に当たるファイルがありません/);
     assert.match(method, /- 実装へ広げる：/);
     // 継承で除外したファイルの子を数えないことを書く（指摘 R-04）
     assert.match(method, /\n- 継承による広げでは、除外したファイルの中の子のクラスは候補にも外部にも数えない/);

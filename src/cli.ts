@@ -22,7 +22,7 @@ import type { InputIssue } from "./core/errors.ts";
 import { sanitize } from "./core/display.ts";
 import { loadEntrypoints } from "./input/entrypoints.ts";
 import { scanProject } from "./scan/project.ts";
-import { parseExcludePatterns, unmatchedWarning } from "./scan/exclude.ts";
+import { mergeExcludes, parseExcludePatterns, unmatchedWarning } from "./scan/exclude.ts";
 import type { ExcludePattern } from "./scan/exclude.ts";
 import { readSource } from "./measure/lines.ts";
 import { measureFile } from "./measure/units.ts";
@@ -72,6 +72,7 @@ const USAGE = [
   "                  大文字と小文字を区別します。**：0 個以上のディレクトリ、*：/ を含まない 0 文字以上、?：/ 以外の 1 文字",
   "                  （例：--exclude 'e2e/**' --exclude 'src/**/testing/**' --exclude vite.config.ts）。",
   "                  外したファイルも型の解決には使います。どのファイルにも当たらないパターンは警告にして続けます。",
+  "                  いつも外すものは、エントリポイント定義の excludes に並べて書けます（両方に書けば合わせて外します）。",
   "",
 ].join("\n");
 
@@ -151,10 +152,11 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
       env.stdout(USAGE);
       return EXIT_OK;
     }
-    const { projectRoot, entrypoints, outputDir, excludes } = parsed.args;
+    const { projectRoot, entrypoints, outputDir } = parsed.args;
 
     // 入力の確かめ：引数 → エントリポイント定義 → 対象ルート。すべて通るまで出力先には何も作らない。
     const definition = loadEntrypoints(path.resolve(env.cwd, entrypoints), entrypoints);
+    const excludes = mergeExcludes(definition.excludes, parsed.args.excludes);
     const scanned = scanProject(path.resolve(env.cwd, projectRoot), excludes);
     for (const w of scanned.configWarnings) env.stderr(`警告：${sanitize(w)}。\n`);
     // どのファイルにも当たらないパターンは、綴りの誤りの疑いとして警告し、続ける（BR2.4）。

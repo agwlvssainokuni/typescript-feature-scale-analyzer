@@ -15,6 +15,7 @@
  */
 import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
+import { EXCLUDE_PATTERNS_LABEL } from "../scan/exclude.ts";
 import { compareStrings } from "../scan/project.ts";
 import type { FeatureSpec, RouteSpec } from "../input/entrypoints.ts";
 import type { CallSite, Passing } from "../graph/callGraph.ts";
@@ -57,7 +58,7 @@ export function describeWarning(warning: EntryPointWarning): string {
 }
 
 const FIX_EXCLUDED_ENTRY =
-  "--exclude のパターンを見直して起点のファイルを外さないようにするか、エントリポイント定義からその起点を外してください。";
+  `${EXCLUDE_PATTERNS_LABEL}を見直して起点のファイルを外さないようにするか、エントリポイント定義からその起点を外してください。`;
 
 /**
  * 起点（units のシグネチャのファイル、ルートの element の宣言のファイル）が除外したファイルにあれば、
@@ -120,7 +121,7 @@ export interface RouteCoverage {
 /**
  * どの機能にも割り当てていないルートを探す。割り当て忘れた画面だけが使うコードは、黙って未到達に入るため。
  * 機能の routes にパスがあるか、画面の単位が機能の units にあれば割り当て済みとする（包む部品だけでは割り当てとしない）。
- * 転送だけのルートのように自前の部品を描かないものと、画面を --exclude で外したものは、計測に関わらないので数えない。
+ * 転送だけのルートのように自前の部品を描かないものと、画面を除外したものは、計測に関わらないので数えない。
  */
 export function checkRouteCoverage(features: readonly FeatureSpec[], routes: readonly RouteEntry[], ignoredRoutes: readonly RouteSpec[]): RouteCoverage {
   const paths = new Set(routes.map((r) => r.path));
@@ -159,7 +160,7 @@ export interface ReachResult {
  * どの機能も到達しない）は、機能の側から渡した側をたどれないので、条件なしでたどる。
  * 機能の units は、unitSignatures（計測したすべての単位のシグネチャ）に完全に一致するものだけを起点にし、
  * 一致しないものは UNIT_NOT_FOUND の警告にして続ける。
- * 起点（units のシグネチャのファイル、ルートの element の宣言のファイル）が excludedFiles（--exclude で外したファイル）に
+ * 起点（units のシグネチャのファイル、ルートの element の宣言のファイル）が excludedFiles（除外したファイル）に
  * あれば、すべて集めて入力の誤り（終了コード 1）にする（BR2.5）。
  */
 export function computeReach(

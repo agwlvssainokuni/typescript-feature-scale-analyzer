@@ -18,7 +18,7 @@ import path from "node:path";
 import * as ts from "../compiler/compiler.ts";
 import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
-import { applyExcludes } from "./exclude.ts";
+import { EXCLUDE_PATTERNS_LABEL, applyExcludes } from "./exclude.ts";
 import type { ExcludeMatch, ExcludePattern } from "./exclude.ts";
 
 export interface SourceFileEntry {
@@ -44,7 +44,7 @@ export interface ScannedProject {
   compilerOptions: ts.CompilerOptions;
   /** プログラムの根になるファイル（tsconfig.json が含むすべて。型の宣言のファイルも含む。除外したファイルも残す）。 */
   programFiles: string[];
-  /** --exclude に当たって files から外したファイル（相対パスの辞書順）。型の解決にだけ使う（BR2.3）。 */
+  /** 除外のパターンに当たって files から外したファイル（相対パスの辞書順）。型の解決にだけ使う（BR2.3）。 */
   excludedFiles: SourceFileEntry[];
   /** パターンごとの当たったファイルの数（書いた順。BR2.4・BR2.6）。 */
   excludeMatches: ExcludeMatch[];
@@ -238,8 +238,8 @@ export function scanProject(projectRoot: string, excludes: readonly ExcludePatte
     throw new InputError([
       {
         reason: `すべての対象のファイル（${files.length} 件）が除外のパターンに当たり、計測するものがありません`,
-        item: "--exclude",
-        fix: "--exclude のパターンを見直してください。",
+        item: "excludes・--exclude",
+        fix: `${EXCLUDE_PATTERNS_LABEL}を見直してください。`,
       },
     ]);
   }

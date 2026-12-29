@@ -193,3 +193,27 @@ test("ignoredRoutes（わざと機能に割り当てないルート）を読み�
   assert.deepEqual(issues.map((i) => [i.line, i.item]), [[6, "ignoredRoutes[0]"], [7, "ignoredRoutes[1].path"], [9, "ignoredRoutes[2].why"]]);
   assert.deepEqual(issuesOf([...features, "ignoredRoutes: []", ""].join("\n")).map((i) => i.item), ["ignoredRoutes"]);
 });
+
+test("excludes（除外のパターン）を読み、書き方の誤りは行と項目つきで集める", () => {
+  const features = ["features:", "  - featureId: A", "    routes:", "      - path: /a"];
+  const parse = (lines: string[]) => parseEntrypoints([...features, ...lines, ""].join("\n"), "entrypoints.yaml").excludes.map((p) => [p.text, p.source]);
+  assert.deepEqual(parse(["excludes:", "  - e2e/**", '  - "**/*.gen.ts"']), [["e2e/**", "DEFINITION"], ["**/*.gen.ts", "DEFINITION"]]);
+  assert.deepEqual(parse([]), []);
+
+  const issues = issuesOf([...features, "excludes:", "  - /src/**", "  - ''", "  - a/b.ts", "  - 3", "  - a/b.ts", ""].join("\n"));
+  assert.deepEqual(
+    issues.map((i) => [i.line, i.item, i.reason]),
+    [
+      [6, "excludes[0]", "除外のパターンが / で始まっています（対象ルートからの相対パスで書きます）：/src/**"],
+      [7, "excludes[1]", "除外のパターンが空です"],
+      [9, "excludes[3]", "excludes の値が文字列ではありません"],
+      [10, "excludes[4]", "excludes の値 a/b.ts が重なっています"],
+    ],
+  );
+  assert.ok(issues.every((i) => i.file === "entrypoints.yaml"));
+  assert.deepEqual(issuesOf([...features, "excludes: e2e/**", ""].join("\n")).map((i) => i.item), ["excludes"]);
+  // 引用符のない * は YAML の別名と読まれるので、直し方で引用符を示す
+  const [alias] = issuesOf([...features, "excludes:", "  - **/*.gen.ts", ""].join("\n"));
+  assert.equal(alias!.line, 6);
+  assert.match(alias!.fix, /引用符で囲んで/);
+});

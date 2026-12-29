@@ -17,8 +17,12 @@ import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
 import { sanitize } from "../core/display.ts";
 
-/** --exclude で指定した除外の glob の 1 つ（確かめ済み）。 */
+/** 除外のパターンを書いた場所。DEFINITION はエントリポイント定義の excludes、OPTION は引数の --exclude。 */
+export type ExcludeSource = "DEFINITION" | "OPTION";
+
+/** 除外の glob の 1 つ（確かめ済み）。どちらの場所に書いても、対象ルートからの相対パスに当てる。 */
 export interface ExcludePattern {
+  source: ExcludeSource;
   /** 利用者が書いたままのパターン。 */
   text: string;
   /** パスの全体に当てる正規表現（大文字と小文字を区別する）。 */
@@ -28,6 +32,7 @@ export interface ExcludePattern {
 /** パターンごとの、当たったファイルの数（書いた順）。 */
 export interface ExcludeMatch {
   pattern: string;
+  source: ExcludeSource;
   matchedFileCount: number;
 }
 
@@ -38,11 +43,14 @@ export interface ExcludeResult {
   matches: ExcludeMatch[];
 }
 
-const FIX_GLOB =
+/** 除外のパターンを見直してもらうときの直し方の文の、パターンの呼び方。 */
+export const EXCLUDE_PATTERNS_LABEL = "除外のパターン（定義の excludes と --exclude）";
+
+export const FIX_GLOB =
   "対象ルートからの相対パス（/ 区切り）の glob を書いてください。使えるのは **（0 個以上のディレクトリ。段の全体として書く）・*（/ を含まない 0 文字以上）・?（/ 以外の 1 文字）です（例：e2e/**、src/**/testing/**、vite.config.ts）。";
 
 /** パターンの書き方の誤り（BR2.1）。誤りがなければ undefined。 */
-function validateGlob(text: string): string | undefined {
+export function validateGlob(text: string): string | undefined {
   if (text === "") return "除外のパターンが空です";
   const bad = [...text].find((c) => "[]{}\\".includes(c));
   if (bad !== undefined) return `除外のパターンに使えない文字 ${bad} があります：${text}`;
@@ -107,16 +115,22 @@ export function parseExcludePatterns(texts: readonly string[]): ExcludePattern[]
       issues.push({ reason, item: "--exclude", fix: FIX_GLOB });
       continue;
     }
-    patterns.push({ text, regex: compileGlob(text) });
+    patterns.push({ text, source: "OPTION", regex: compileGlob(text) });
   }
   if (issues.length > 0) throw new InputError(issues);
   return patterns;
 }
 
+/** 定義の excludes に --exclude を足す。同じパターンは、先に書いた定義のほうだけを残す。 */
+export function mergeExcludes(definition: readonly ExcludePattern[], option: readonly ExcludePattern[]): ExcludePattern[] {
+  const known = new Set(definition.map((p) => p.text));
+  return [...definition, ...option.filter((p) => !known.has(p.text))];
+}
+
 /** 相対パスの一覧に除外を当てる。どれかのパターンに当たれば除外（BR2.2）。パターンごとの当たった数も返す（BR2.4）。 */
 export function applyExcludes(relativePaths: readonly string[], patterns: readonly ExcludePattern[]): ExcludeResult {
   const excluded = new Set<string>();
-  const matches: ExcludeMatch[] = patterns.map((p) => ({ pattern: p.text, matchedFileCount: 0 }));
+  const matches: ExcludeMatch[] = patterns.map((p) => ({ pattern: p.text, source: p.source, matchedFileCount: 0 }));
   for (const rel of relativePaths) {
     patterns.forEach((p, i) => {
       if (p.regex.test(rel)) {

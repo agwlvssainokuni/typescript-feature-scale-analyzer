@@ -171,7 +171,7 @@ test("参照先がない・読めないとき、対象が 1 つもないとき�
   assert.deepEqual(empty.map((i) => [i.reason, i.file]), [["計測の対象のファイルが 1 つもありません", "tsconfig.json"]]);
 
   const excluded = issuesOf({ "tsconfig.json": JSON.stringify({ include: ["src"] }), "src/a.ts": "export {};\n" }, ["src/**"]);
-  assert.deepEqual(excluded.map((i) => [i.reason, i.item]), [["すべての対象のファイル（1 件）が除外のパターンに当たり、計測するものがありません", "--exclude"]]);
+  assert.deepEqual(excluded.map((i) => [i.reason, i.item]), [["すべての対象のファイル（1 件）が除外のパターンに当たり、計測するものがありません", "excludes・--exclude"]]);
 });
 
 test("対象のファイルの判定", () => {

@@ -105,9 +105,9 @@ test("当たらないパターンは誤りにせず数 0 として続け、当�
   const r = applyExcludes(["e2e/a.ts", "src/a.ts", "src/x/testing/m.ts", "src/b.ts"], patterns);
   assert.deepEqual([...r.excluded].sort(), ["e2e/a.ts", "src/x/testing/m.ts"]);
   assert.deepEqual(r.matches, [
-    { pattern: "e2e/**", matchedFileCount: 1 },
-    { pattern: "nope/**", matchedFileCount: 0 },
-    { pattern: "src/**/testing/**", matchedFileCount: 1 },
+    { pattern: "e2e/**", source: "OPTION", matchedFileCount: 1 },
+    { pattern: "nope/**", source: "OPTION", matchedFileCount: 0 },
+    { pattern: "src/**/testing/**", source: "OPTION", matchedFileCount: 1 },
   ]);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fsa-"));

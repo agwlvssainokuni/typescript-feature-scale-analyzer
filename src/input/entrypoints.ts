@@ -18,6 +18,8 @@ import { LineCounter, Parser, isMap, isScalar, isSeq, parseDocument } from "yaml
 import type { Node as YamlNode, Pair, YAMLMap } from "yaml";
 import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
+import { FIX_GLOB, compileGlob, validateGlob } from "../scan/exclude.ts";
+import type { ExcludePattern } from "../scan/exclude.ts";
 
 export interface RouteSpec {
   path: string;
@@ -48,11 +50,13 @@ export interface EntrypointDefinition {
   features: FeatureSpec[];
   /** わざとどの機能にも割り当てないルート（任意）。割り当て忘れの警告から外すだけで、計測の結果は変えない。 */
   ignoredRoutes: RouteSpec[];
+  /** 計測から外すファイルの glob（任意）。--exclude と同じく、定義の置き場所ではなく --project-root からの相対パスに当てる。 */
+  excludes: ExcludePattern[];
 }
 
 const FEATURE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SCHEMA_VERSION_PATTERN = /^1\.[0-9]+$/;
-const TOP_KEYS = ["schemaVersion", "features", "ignoredRoutes"];
+const TOP_KEYS = ["schemaVersion", "features", "ignoredRoutes", "excludes"];
 const FEATURE_KEYS = ["featureId", "description", "routes", "units"];
 /** `<相対パス>#<名前>`。どちらの側も空でなく、空白を含まない。 */
 const UNIT_SIGNATURE_PATTERN = /^[^#\s]+#[^#\s]+$/u;
@@ -161,6 +165,29 @@ export function parseEntrypoints(text: string, displayPath: string): EntrypointD
   const ignoredPair = findPair(root, "ignoredRoutes");
   const ignoredRoutes = ignoredPair ? readRoutePaths(ignoredPair, "ignoredRoutes", "ignoredRoutes") : [];
 
+  const excludes: ExcludePattern[] = [];
+  const excludesPair = findPair(root, "excludes");
+  if (excludesPair) {
+    const seq = excludesPair.value as YamlNode | null;
+    if (!isSeq(seq) || seq.items.length === 0) {
+      add("excludes が 1 件以上の並びではありません", "excludes", seq ?? (excludesPair.key as YamlNode), "excludes に除外のパターンを「- e2e/**」のように 1 件以上書いてください。");
+    } else {
+      seq.items.forEach((itemNode, i) => {
+        const item = `excludes[${i}]`;
+        const v = itemNode as YamlNode;
+        if (!isScalar(v) || typeof v.value !== "string") {
+          add("excludes の値が文字列ではありません", item, v, FIX_GLOB);
+          return;
+        }
+        const text = v.value;
+        const reason = validateGlob(text);
+        if (reason !== undefined) add(reason, item, v, FIX_GLOB);
+        else if (excludes.some((p) => p.text === text)) add(`excludes の値 ${text} が重なっています`, item, v, "同じパターンは 1 度だけ書いてください。");
+        else excludes.push({ text, source: "DEFINITION", regex: compileGlob(text) });
+      });
+    }
+  }
+
   const features: FeatureSpec[] = [];
   const featuresPair = findPair(root, "features");
   if (!featuresPair) {
@@ -251,7 +278,7 @@ export function parseEntrypoints(text: string, displayPath: string): EntrypointD
   }
 
   if (issues.length > 0) throw new InputError(sortIssues(issues));
-  return { schemaVersion, features, ignoredRoutes };
+  return { schemaVersion, features, ignoredRoutes, excludes };
 }
 
 /** 字句の段階の確かめ：タグ・アンカー・別名・%TAG の指示・2 つめ以降の文書を、行つきの誤りにする。 */
@@ -274,7 +301,7 @@ function checkLexical(text: string, displayPath: string): InputIssue[] {
       if (tok.type === "anchor") {
         issues.push({ reason: "アンカー（&）は使えません", file: displayPath, line, fix: "アンカーを除き、値をそのまま書いてください。" });
       } else if (tok.type === "alias") {
-        issues.push({ reason: "別名（*）は使えません", file: displayPath, line, fix: "別名を除き、値をそのまま書いてください。" });
+        issues.push({ reason: "別名（*）は使えません", file: displayPath, line, fix: '* で始まる値（ルートの * や、除外のパターンの **/a.ts など）は、"*" のように引用符で囲んで書いてください。別名なら、除いて値をそのまま書いてください。' });
       } else if (tok.type === "tag") {
         issues.push({ reason: "タグ（!）は使えません", file: displayPath, line, fix: "タグを除いてください。" });
       } else if (tok.type === "directive" && typeof tok.source === "string" && tok.source.startsWith("%TAG")) {

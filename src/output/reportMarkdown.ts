@@ -45,7 +45,7 @@ export interface ReportModel {
   warnings: readonly EntryPointWarning[];
   routeCoverage: RouteCoverage;
   externalCallCount: number;
-  /** --exclude のパターンと当たったファイルの数（書いた順）。指定がなければ空（BR2.6）。 */
+  /** 除外のパターン（定義の excludes、--exclude の順）と当たったファイルの数（書いた順）。指定がなければ空（BR2.6）。 */
   excludes?: readonly ExcludeMatch[];
   /** tsconfig.json の references をたどって読んだ設定（先頭がコンパイラの設定に使ったもの）。たどらなければ空か省略。 */
   referencedConfigs?: readonly ReferencedConfig[];
@@ -271,12 +271,12 @@ export function renderReport(m: ReportModel): string {
   // 除外のパターン（BR2.6）。書いた順に、当たったファイルの数と、当たらないパターンの警告（BR2.4）を並べる。
   const excludes = m.excludes ?? [];
   if (excludes.length === 0) {
-    push("- 除外のパターン（--exclude）：なし");
+    push("- 除外のパターン（定義の excludes と --exclude）：なし");
   } else {
-    push("- 除外のパターン（--exclude、書いた順）：当たったファイルは計測・到達・按分・全体総量のどれにも入れず、型の解決にだけ使いました。");
+    push("- 除外のパターン（定義の excludes と --exclude を、この順に書いた順）：当たったファイルは計測・到達・按分・全体総量のどれにも入れず、型の解決にだけ使いました。");
     for (const e of excludes) {
       const warn = e.matchedFileCount === 0 ? `（警告：${unmatchedWarning(e.pattern)}）` : "";
-      push(`  - ${codeSpan(sanitize(e.pattern))}：${e.matchedFileCount} 件${warn}`);
+      push(`  - ${codeSpan(sanitize(e.pattern))}（${e.source === "DEFINITION" ? "定義" : "--exclude"}）：${e.matchedFileCount} 件${warn}`);
     }
   }
   push(`- ツールの版：${sanitize(TOOL_VERSION)}`, "");
