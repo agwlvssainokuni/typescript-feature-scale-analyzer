@@ -172,11 +172,14 @@ export function computeReach(
   // まず、渡した側に到達したときだけ辺をたどり、どの機能からも届かない単位を知る。その単位どうしで渡した辺は、次に条件なしでたどる。
   // 受け取った単位に機能が到達していれば、それは機能の側からの呼び出しなので、届かない単位が渡した関数は来ない。
   const reachable = new Set<string>();
+  // 単位でない関数は途中の節としてだけ通り、到達した単位には数えない。
+  const inline = new Set(callSites.filter((c) => c.inline).map((c) => c.calleeSignature));
   for (const entries of entriesByFeature.values()) for (const sig of walk(entries, edges, () => false).keys()) reachable.add(sig);
 
   for (const feature of sortedFeatures) {
     const distances = walk(entriesByFeature.get(feature)!, edges, (p) => !reachable.has(p.by) && (p.to === undefined || !reachable.has(p.to)));
     const records = [...distances]
+      .filter(([signature]) => !inline.has(signature))
       .map(([signature, distance]): ReachRecord => ({ featureId: feature.featureId, signature, reachKind: distance === 0 ? "ENTRY_POINT" : "DIRECT", distance }))
       .sort((a, b) => compareStrings(a.signature, b.signature));
     reaches.push(...records);

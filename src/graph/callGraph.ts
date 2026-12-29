@@ -22,8 +22,10 @@ import type { ScannedProject } from "../scan/project.ts";
 import { lineOfPosition } from "../measure/lines.ts";
 import { nodeKey } from "../measure/units.ts";
 import type { ClassInfo, FileMeasurement, Unit } from "../measure/units.ts";
-import { FLOW_MAX_CANDIDATES, FLOW_MAX_VIA, FlowIndex } from "./flowIndex.ts";
+import { FLOW_MAX_CANDIDATES, FLOW_MAX_VIA, FlowIndex, isFunctionLikeWithBody } from "./flowIndex.ts";
 import type { FlowValue } from "./flowIndex.ts";
+import { ModuleReferences, moduleValueOf } from "./moduleReferences.ts";
+import type { ModuleValue } from "./moduleReferences.ts";
 
 export type UnresolvedReason =
   | "RECEIVER_UNKNOWN"
@@ -48,13 +50,27 @@ export const UNRESOLVED_REASONS: readonly UnresolvedReason[] = [
 ];
 
 /** 実装へ広げる対象の宣言の種類（rules.md の「宣言の種類と集め方」の表の行。BR1.1）。 */
-export type ExpansionTargetKind = "INTERFACE_MEMBER" | "TYPE_MEMBER" | "VALUE_HOLDER" | "ABSTRACT_METHOD" | "OVERRIDDEN_METHOD";
+export type ExpansionTargetKind = "INTERFACE_MEMBER" | "TYPE_MEMBER" | "VALUE_HOLDER" | "ABSTRACT_METHOD" | "OVERRIDDEN_METHOD" | "OBJECT_METHOD";
 
 export type CallKind = "CALL" | "NEW" | "JSX" | "REFERENCE";
 
+/**
+ * 単位でない関数。モジュールの直下のオブジェクトなどに書いた関数で、行はどの単位にも属さないが、
+ * 中の呼び出しをたどれるように、呼ばれるものだけをグラフの途中の節にする。
+ */
+export interface InlineFunction {
+  /** `<相対パス>#(単位でない関数 <行>:<列>)`。 */
+  signature: string;
+  relativePath: string;
+  node: ts.Node;
+}
+
 /** 流れてきた関数の値の、渡され方の 1 つ。 */
 export interface Passing {
-  /** 値を書いた単位（渡した側）のシグネチャ。 */
+  /**
+   * 値を書いた単位（渡した側）のシグネチャ。モジュールの直下に書いた値（設定のオブジェクトなど）なら、それを使う単位。
+   * 単位でない関数の中に書いた値なら、その関数。
+   */
   by: string;
   /** 値を引数か JSX の属性で直接受け取った単位のシグネチャ。直接渡していないか、単位でなければなし。 */
   to?: string;
@@ -71,9 +87,11 @@ export interface CallSite {
   /**
    * 呼び出し先が流れてきた関数の値のときの、渡され方（by・to の辞書順）。
    * 共通部品が渡された関数を呼ぶ辺は、渡しうるすべての側へ張るので、到達はこれを見て、渡した側に届いた機能だけにたどらせる。
-   * ないときは条件のない辺（宣言から直に決まるもの・継承による広げ・モジュールの直下に書かれた値）。
+   * ないときは条件のない辺（宣言から直に決まるもの・継承による広げ・モジュールの直下の値で使う単位が決まらないもの）。
    */
   passedBy?: readonly Passing[];
+  /** 呼び出し先が単位でない関数（InlineFunction）であること。到達の途中の節で、到達した単位には数えない。 */
+  inline?: true;
 }
 
 export interface UnresolvedCall {
@@ -103,9 +121,10 @@ export type Resolution =
   /**
    * 実装へ広げた結果（BR1.5・BR1.6）。units の各単位へ同じ位置の辺を作り、external を外部の呼び出しに数え、
    * reason があれば未解決も 1 件記録する（PARTIAL_FLOW は辺を作ったうえで記録する）。
-   * passedBy は、流れてきた値だけから候補になった単位の、値の渡され方（CallSite の passedBy）。
+   * inlines は候補のうち単位でない関数で、同じように辺を作る。
+   * passedBy は、流れてきた値だけから候補になった呼び出し先の、値の渡され方（CallSite の passedBy）。
    */
-  | { kind: "EXPANDED"; units: Unit[]; external: number; reason: UnresolvedReason | undefined; passedBy?: ReadonlyMap<Unit, readonly Passing[]> };
+  | { kind: "EXPANDED"; units: Unit[]; external: number; reason: UnresolvedReason | undefined; inlines?: InlineFunction[]; passedBy?: ReadonlyMap<Unit | InlineFunction, readonly Passing[]> };
 
 /** 型チェッカーと、宣言から単位を引く索引。 */
 export interface AnalysisContext {
@@ -204,10 +223,14 @@ export class Resolver {
   private readonly flow: FlowIndex | undefined;
   /** 相対パス → そのファイルの単位（候補を含むいちばん内側の単位を探すため）。 */
   private unitsByFile: Map<string, Unit[]> | undefined;
+  private readonly inlineFunctions = new Map<ts.Node, InlineFunction>();
+  private readonly references: ModuleReferences;
+  private readonly passingsByValue = new Map<FlowValue, readonly Passing[] | undefined>();
 
   constructor(ctx: AnalysisContext, flow?: FlowIndex) {
     this.ctx = ctx;
     this.flow = flow;
+    this.references = new ModuleReferences(ctx);
   }
 
   private isTargetSourceFile(sf: ts.SourceFile): boolean {
@@ -314,6 +337,7 @@ export class Resolver {
       if (ts.isTypeLiteralNode(decl.parent)) return "TYPE_MEMBER";
       return undefined;
     }
+    if (ts.isMethodDeclaration(decl) && ts.isObjectLiteralExpression(decl.parent)) return decl.body ? "OBJECT_METHOD" : undefined;
     if (ts.isMethodDeclaration(decl) && (ts.isClassDeclaration(decl.parent) || ts.isClassExpression(decl.parent))) {
       const mods = decl.getModifiers() ?? [];
       if (mods.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return undefined;
@@ -341,8 +365,11 @@ export class Resolver {
     return undefined;
   }
 
-  /** 候補の実装を含むいちばん内側の単位（BR1.4）。除外したファイルや単位の外なら undefined（外部として数える）。 */
-  private unitOfCandidate(c: ts.Node, mode: "CALL" | "NEW" | "JSX"): Unit | undefined {
+  /**
+   * 候補の実装を含むいちばん内側の単位（BR1.4）。単位の外の関数なら、単位でない関数。
+   * 除外したファイルのものと、呼べる単位のないクラスは undefined（外部として数える）。
+   */
+  private targetOfCandidate(c: ts.Node, mode: "CALL" | "NEW" | "JSX"): Unit | InlineFunction | undefined {
     const rel = this.ctx.relativeByFileName.get(normalizeFileName(c.getSourceFile().fileName));
     if (rel === undefined) return undefined;
     const key = nodeKey(rel, c);
@@ -353,7 +380,25 @@ export class Resolver {
     }
     const direct = this.ctx.unitByDeclaration.get(key);
     if (direct) return direct;
-    return this.innermostUnitAt(rel, c.getStart());
+    return this.innermostUnitAt(rel, c.getStart()) ?? this.inlineFunctionAt(rel, c);
+  }
+
+  /** 単位の外の節を含む、いちばん外側の関数。中の関数の呼び出しも、単位と同じくこの関数のものとする。 */
+  private inlineFunctionAt(rel: string, node: ts.Node): InlineFunction | undefined {
+    let fn: ts.Node | undefined;
+    for (let n: ts.Node | undefined = node; n; n = n.parent) if (isFunctionLikeWithBody(n)) fn = n;
+    if (!fn) return undefined;
+    let inline = this.inlineFunctions.get(fn);
+    if (!inline) {
+      const file = this.ctx.sourceFiles.find((s) => s.relativePath === rel);
+      if (!file) return undefined;
+      const pos = fn.getStart();
+      const { lines } = file.measurement.profile;
+      const line = lineOfPosition(lines, pos);
+      inline = { signature: `${rel}#(単位でない関数 ${line}:${pos - lines.starts[line - 1]! + 1})`, relativePath: rel, node: fn };
+      this.inlineFunctions.set(fn, inline);
+    }
+    return inline;
   }
 
   /** ファイルの位置を含むいちばん内側の単位。単位の外（モジュールの直下など）なら undefined。 */
@@ -368,22 +413,51 @@ export class Resolver {
     return best;
   }
 
-  /** 値の渡され方。値が単位の外（モジュールの直下など）に書かれていれば、渡した側がないので undefined。 */
-  private passingOf(v: FlowValue): Passing | undefined {
-    const by = this.innermostUnitAt(v.relativePath, v.pos);
-    if (!by) return undefined;
-    const to = this.receiverOf(v.node);
-    return to ? { by: by.signature, to: to.signature } : { by: by.signature };
+  /** 値の渡され方。渡した側が決まらなければ undefined（条件のない辺になる）。 */
+  private passingsOf(v: FlowValue): readonly Passing[] | undefined {
+    if (!this.passingsByValue.has(v)) this.passingsByValue.set(v, this.passingsAt(v.relativePath, v.node, new Set()));
+    return this.passingsByValue.get(v);
   }
 
-  /** 値を引数か JSX の属性で直接受け取る単位。引数・属性のオブジェクトのリテラルの中に書いた値も、直接渡したものとする。 */
+  /**
+   * 節に書いた値の渡され方。単位か単位でない関数の中なら、それが渡した側。モジュールの直下の値（設定のオブジェクトなど）の中なら、
+   * その値を使うところを渡した側とする（別のモジュールの直下の値から使っていれば、さらにそれを使うところ）。
+   * 使うところがない（ツールから見えない）か、モジュールの直下の文で直に使っていれば、決まらない。
+   */
+  private passingsAt(rel: string, node: ts.Node, seen: Set<ModuleValue>): readonly Passing[] | undefined {
+    // 値そのものが単位でない関数のときに、それ自身を渡した側としないように、囲む側から探す。
+    const owner = this.innermostUnitAt(rel, node.getStart()) ?? this.inlineFunctionAt(rel, node.parent);
+    if (owner) {
+      const to = this.receiverOf(node);
+      return [to ? { by: owner.signature, to: to.signature } : { by: owner.signature }];
+    }
+    const value = moduleValueOf(node);
+    if (!value) return undefined;
+    if (seen.has(value)) return [];
+    seen.add(value);
+    const references = this.references.referencesOf(value);
+    if (references.length === 0) return undefined;
+    const out: Passing[] = [];
+    for (const r of references) {
+      const passings = this.passingsAt(r.relativePath, r.node, seen);
+      if (!passings) return undefined;
+      out.push(...passings);
+    }
+    return out;
+  }
+
+  /**
+   * 値を引数か JSX の属性で直接受け取る単位。引数・属性のオブジェクトのリテラルの中に書いた値と、
+   * 値のプロパティ（`config.list`）を渡すことも、直接渡したものとする。
+   */
   private receiverOf(value: ts.Node): Unit | undefined {
     let n = value;
     while (
       ts.isParenthesizedExpression(n.parent) ||
       ts.isObjectLiteralElementLike(n.parent) ||
       ts.isObjectLiteralExpression(n.parent) ||
-      ts.isJsxExpression(n.parent)
+      ts.isJsxExpression(n.parent) ||
+      (ts.isPropertyAccessExpression(n.parent) && n === n.parent.expression)
     ) {
       n = n.parent;
     }
@@ -445,34 +519,46 @@ export class Resolver {
       if (kind === "INTERFACE_MEMBER" || kind === "ABSTRACT_METHOD" || kind === "OVERRIDDEN_METHOD") {
         for (const impl of flow.implementationsOf(decl)) addCandidate(impl, undefined);
       }
-      if (kind === "TYPE_MEMBER" || kind === "VALUE_HOLDER") inheritanceOnly = false;
+      if (kind === "OBJECT_METHOD") {
+        // オブジェクトのリテラルのメソッドは、それ自身が実装。同じ型の別のオブジェクトから流れ込むものも加える。
+        const relativePath = flow.projectRelativePath(decl.getSourceFile())!;
+        addCandidate(decl, { node: decl, relativePath, pos: decl.getStart() });
+        const r = flow.traceSlots(flow.slotKeysOf(decl).keys);
+        for (const [c, origins] of r.candidates) for (const v of origins) addCandidate(c, v);
+        external ||= r.external;
+        unknown ||= r.unknown;
+        limit ||= r.limit;
+      }
+      if (kind === "TYPE_MEMBER" || kind === "VALUE_HOLDER" || kind === "OBJECT_METHOD") inheritanceOnly = false;
     }
 
     const units = new Set<Unit>(baseline);
+    const inlines = new Set<InlineFunction>();
     let externalCandidates = 0;
-    // 単位ごとの、値の渡され方。1 つでも渡した側のない道があれば undefined（条件のない辺）。
-    const passings = new Map<Unit, Map<string, Passing> | undefined>([...baseline].map((u) => [u, undefined]));
+    // 呼び出し先ごとの、値の渡され方。1 つでも渡した側の決まらない道があれば undefined（条件のない辺）。
+    const passings = new Map<Unit | InlineFunction, Map<string, Passing> | undefined>([...baseline].map((u) => [u, undefined]));
     for (const [c, origins] of candidates) {
-      const u = this.unitOfCandidate(c, mode);
-      if (!u) {
+      const t = this.targetOfCandidate(c, mode);
+      if (!t) {
         externalCandidates += 1;
         continue;
       }
-      units.add(u);
-      if (!passings.has(u)) passings.set(u, new Map());
+      if (isInlineFunction(t)) inlines.add(t);
+      else units.add(t);
+      if (!passings.has(t)) passings.set(t, new Map());
       for (const v of origins) {
-        const p = v && this.passingOf(v);
-        if (p) passings.get(u)?.set(`${p.by}\n${p.to ?? ""}`, p);
-        else passings.set(u, undefined);
+        const by = v && this.passingsOf(v);
+        if (by) for (const p of by) passings.get(t)?.set(`${p.by}\n${p.to ?? ""}`, p);
+        else passings.set(t, undefined);
       }
     }
-    const passedBy = new Map<Unit, readonly Passing[]>();
-    for (const [u, byKey] of passings) {
-      if (byKey) passedBy.set(u, [...byKey].sort(([a], [b]) => compareStrings(a, b)).map(([, p]) => p));
+    const passedBy = new Map<Unit | InlineFunction, readonly Passing[]>();
+    for (const [t, byKey] of passings) {
+      if (byKey) passedBy.set(t, [...byKey].sort(([a], [b]) => compareStrings(a, b)).map(([, p]) => p));
     }
-    const sorted = (s: Iterable<Unit>): Unit[] => [...s].sort((a, b) => compareStrings(a.signature, b.signature));
+    const sorted = <T extends { signature: string }>(s: Iterable<T>): T[] => [...s].sort((a, b) => compareStrings(a.signature, b.signature));
     // 上限：広げた候補への辺は作らず、今までの辺だけを残す（BR1.6）。
-    if (limit || units.size > FLOW_MAX_CANDIDATES) {
+    if (limit || units.size + inlines.size > FLOW_MAX_CANDIDATES) {
       return { kind: "EXPANDED", units: sorted(baseline), external: 0, reason: "FLOW_LIMIT" };
     }
     // 出どころの組み合わせと結果（rules.md の表。BR1.6・BR1.7）。外部の件数は「base ＋（外部の印があって未解決にならなければ 1）」。
@@ -480,8 +566,10 @@ export class Resolver {
     // ＋1 はその置き換えで、未解決と外部の和は変わらない。辺の作り方は変えない。
     const partial = unknown ? "PARTIAL_FLOW" : undefined;
     const replaced = external && !unknown ? 1 : 0;
-    if (units.size > 0) return { kind: "EXPANDED", units: sorted(units), external: externalCandidates + replaced, reason: partial, passedBy };
-    // 候補はあるが、すべてが除外したファイルか単位の外：外部の呼び出し 1 件（base）。
+    if (units.size + inlines.size > 0) {
+      return { kind: "EXPANDED", units: sorted(units), inlines: sorted(inlines), external: externalCandidates + replaced, reason: partial, passedBy };
+    }
+    // 候補はあるが、すべてが除外したファイルのもの：外部の呼び出し 1 件（base）。
     if (candidates.size > 0) return { kind: "EXPANDED", units: [], external: 1 + replaced, reason: partial };
     // 候補が 0 で出どころがすべて外部：外部の呼び出し 1 件（前の版の NO_VALUE_FLOW の置き換え）。
     if (replaced === 1) return { kind: "EXPANDED", units: [], external: 1, reason: undefined };
@@ -539,6 +627,25 @@ export class Resolver {
       return undefined;
     }
   }
+
+  /** 値として渡す参照が、モジュールの直下のオブジェクトに書いた関数（`CONFIG.run`）を指せば、その単位でない関数。 */
+  resolveInlineReference(expr: ts.Expression): InlineFunction | undefined {
+    const e = stripParens(expr);
+    if (!ts.isPropertyAccessExpression(e)) return undefined;
+    try {
+      const [d, ...rest] = ts.declarationsOf(this.throughObjectLiteral(this.symbolAt(e.name)));
+      if (!d || rest.length > 0 || !d.parent || !ts.isObjectLiteralExpression(d.parent)) return undefined;
+      const fn = ts.isPropertyAssignment(d) ? stripParens(d.initializer) : d;
+      const target = isFunctionLikeWithBody(fn) ? this.targetOfCandidate(fn, "CALL") : undefined;
+      return target && isInlineFunction(target) ? target : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function isInlineFunction(t: Unit | InlineFunction): t is InlineFunction {
+  return "node" in t;
 }
 
 /** 小文字で始まる組み込みの要素（`div` など）か。 */
@@ -587,35 +694,39 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
   const unresolved: UnresolvedCall[] = [];
   let externalCallCount = 0;
 
-  for (const { relativePath, sourceFile: sf, measurement } of ctx.sourceFiles) {
-    const units = measurement.units;
-    if (units.length === 0) continue;
+  // 呼ばれることの分かった、単位でない関数（見つけた順）。中の呼び出しは、単位の後でたどる。
+  const inlines = new Set<InlineFunction>();
+
+  /** root の子孫の呼び出しを数える。呼び出し元のシグネチャは位置から決め、undefined なら数えない。 */
+  const scan = ({ relativePath, sourceFile: sf, measurement }: AnalysisContext["sourceFiles"][number], root: ts.Node, callerAt: (pos: number) => string | undefined): void => {
     const lines = measurement.profile.lines;
 
-    const record = (caller: Unit, at: ts.Node, r: Resolution, kind: CallKind, exprNode: ts.Node): void => {
+    const record = (caller: string, at: ts.Node, r: Resolution, kind: CallKind, exprNode: ts.Node): void => {
       const pos = at.getStart(sf);
       const line = lineOfPosition(lines, pos);
       // 呼び出し箇所と未解決で、同じ位置・同じ数え方の列を使う（BR2.1）。
       const column = pos - lines.starts[line - 1]! + 1;
-      const edge = (unit: Unit, passedBy?: readonly Passing[]): void => {
+      const edge = (target: Unit | InlineFunction, passedBy?: readonly Passing[]): void => {
+        if (isInlineFunction(target)) inlines.add(target);
         callSites.push({
-          callerSignature: caller.signature,
-          calleeSignature: unit.signature,
+          callerSignature: caller,
+          calleeSignature: target.signature,
           relativePath,
           line,
           column,
           kind,
           ...(passedBy && { passedBy }),
+          ...(isInlineFunction(target) && { inline: true }),
         });
       };
       const unresolvedCall = (reason: UnresolvedReason): void => {
-        unresolved.push({ callerSignature: caller.signature, expression: expressionText(exprNode, sf), reason, relativePath, line, column });
+        unresolved.push({ callerSignature: caller, expression: expressionText(exprNode, sf), reason, relativePath, line, column });
       };
       if (r.kind === "UNIT") {
         edge(r.unit);
       } else if (r.kind === "EXPANDED") {
         // 候補ごとに同じ位置の辺を作り（FR1.5）、単位にならない候補を外部に数え、理由があれば未解決も記録する（BR1.5）。
-        for (const u of r.units) edge(u, r.passedBy?.get(u));
+        for (const t of [...r.units, ...(r.inlines ?? [])]) edge(t, r.passedBy?.get(t));
         externalCallCount += r.external;
         if (r.reason !== undefined) unresolvedCall(r.reason);
       } else if (r.kind === "EXTERNAL") {
@@ -624,15 +735,17 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
         unresolvedCall(r.reason);
       }
     };
-    const reference = (caller: Unit, arg: ts.Expression): void => {
+    const reference = (caller: string, arg: ts.Expression): void => {
       const unit = resolver.resolveReference(arg);
       if (unit) record(caller, arg, { kind: "UNIT", unit }, "REFERENCE", arg);
+      const inline = unit ? undefined : resolver.resolveInlineReference(arg);
+      if (inline) record(caller, arg, { kind: "EXPANDED", units: [], inlines: [inline], external: 0, reason: undefined }, "REFERENCE", arg);
     };
 
     const visit = (node: ts.Node): void => {
       if (excludedNodeKeys.has(nodeKey(relativePath, node))) return;
-      const caller = ownerOf(units, node.getStart(sf));
-      if (caller) {
+      const caller = callerAt(node.getStart(sf));
+      if (caller !== undefined) {
         if (ts.isCallExpression(node) && node.expression.kind !== ts.SyntaxKind.ImportKeyword) {
           record(caller, node, resolver.resolveCallee(node.expression, "CALL"), "CALL", node);
           for (const a of node.arguments) reference(caller, a);
@@ -649,8 +762,15 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
       }
       node.forEachChild(visit);
     };
-    sf.forEachChild(visit);
+    root.forEachChild(visit);
+  };
+
+  for (const file of ctx.sourceFiles) {
+    const { units } = file.measurement;
+    if (units.length > 0) scan(file, file.sourceFile, (pos) => ownerOf(units, pos)?.signature);
   }
+  // 集合に足しながら回すので、単位でない関数から呼ばれる単位でない関数もたどる。
+  for (const fn of inlines) scan(ctx.sourceFiles.find((f) => f.relativePath === fn.relativePath)!, fn.node, () => fn.signature);
 
   callSites.sort(
     (a, b) =>

@@ -349,6 +349,30 @@ test("オブジェクトにまとめた関数は、typeof の型で受けても�
     ["src/lib/orderApi.ts#refreshOrders"],
   );
   assert.deepEqual(g.unresolved.filter((u) => u.relativePath === "src/pages/OrdersPage.tsx"), []);
-  // オブジェクトはモジュールの直下で作られるので、渡した側の条件は付かない
-  assert.ok(g.callSites.filter((c) => c.calleeSignature.startsWith("src/lib/orderApi.ts#")).every((c) => c.passedBy === undefined));
+  // オブジェクトはモジュールの直下で作られるので、そのオブジェクトを使う単位が渡した側になる
+  const page = "src/pages/OrdersPage.tsx#OrdersPage";
+  assert.deepEqual(g.callSites.find((c) => c.callerSignature === hook && c.line === 6)!.passedBy, [{ by: page }, { by: page, to: hook }]);
+});
+
+test("モジュールの直下のオブジェクトに書いた無名の関数の中の呼び出しへ、そのオブジェクトを使う画面の機能だけが届く", () => {
+  const ctx = contextOf([], path.join(import.meta.dirname, "fixtures", "callback-app"));
+  const g = buildCallGraph(ctx, readRoutes(ctx).excludedNodeKeys);
+  // 無名の関数は単位ではないので、辺の途中の節になる（名前は、書かれた行と列）
+  const list = "src/lib/roleList.ts#(単位でない関数 6:9)";
+  const site = g.callSites.find((c) => c.calleeSignature === list)!;
+  assert.deepEqual([site.callerSignature, site.line, site.inline], ["src/lib/adminList.ts#useAdminList", 11, true]);
+  assert.deepEqual(site.passedBy, [{ by: "src/pages/RolesPage.tsx#RolesPage", to: "src/lib/adminList.ts#useAdminList" }]);
+  assert.deepEqual(calleesAt(g, list, 6), ["src/lib/adminApi.ts#listRoles"]);
+  // 呼ばれることのない無名の関数の中は、辺にも未解決にも数えない
+  assert.deepEqual(unresolvedAt(g, "src/lib/roleList.ts", 12), []);
+
+  const units = new Set(ctx.sourceFiles.flatMap((s) => s.measurement.units.map((u) => u.signature)));
+  const feature = (featureId: string, signature: string) => ({ featureId, description: undefined, routes: [], units: [{ signature, line: 1 }] });
+  const r = computeReach([feature("members", "src/pages/MembersPage.tsx#MembersPage"), feature("roles", "src/pages/RolesPage.tsx#RolesPage")], [], g.callSites, units);
+  const of = (id: string): string[] => r.reaches.filter((x) => x.featureId === id).map((x) => x.signature.replace(/^.*#/, ""));
+  assert.deepEqual(of("members"), ["afterMembers", "flushMembers", "listMembers", "memberTitle", "refreshMembers", "useAdminList", "runLater", "MembersPage"]);
+  assert.deepEqual(of("roles"), ["afterRoles", "listRoles", "roleTitle", "useAdminList", "runLater", "RolesPage"]);
+  // 無名の関数は単位ではないので、到達した単位にも数えない
+  assert.equal(r.reachedCountByFeature.get("roles"), 6);
+  assert.ok([...r.featuresByUnit.keys()].every((s) => units.has(s)));
 });
