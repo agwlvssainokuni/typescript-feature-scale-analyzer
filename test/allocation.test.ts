@@ -106,6 +106,37 @@ test("単位なしの枠に入るのは、単位が 1 つもないファイル�
   assert.equal(reconcile(result).status, "OK");
 });
 
+test("単位のないファイルの行は、宣言を使う単位に到達した機能へ暗黙の紐づけで分け、決まらない分は単位なしに残す", () => {
+  const result = allocate({
+    featureIds: ["A", "B"],
+    files: [
+      { relativePath: "types.ts", parseStatus: "PARSED", totals: c(12, 3, 1), outside: c(12, 2, 1), unattributed: c(0, 1, 0) },
+      { relativePath: "u.ts", parseStatus: "PARSED", totals: c(6, 0, 0), outside: c(0, 0, 0), unattributed: c(0, 0, 0) },
+    ],
+    units: [
+      { signature: "u.ts#a", relativePath: "u.ts", inUnit: c(2, 0, 0) },
+      { signature: "u.ts#ab", relativePath: "u.ts", inUnit: c(2, 0, 0) },
+      { signature: "u.ts#dead", relativePath: "u.ts", inUnit: c(2, 0, 0) },
+    ],
+    declaredLines: [
+      { relativePath: "types.ts", name: "OnlyA", lines: c(4, 1, 0), usedBy: new Set(["u.ts#a", "u.ts#dead"]) },
+      { relativePath: "types.ts", name: "Both", lines: c(4, 0, 0), usedBy: new Set(["u.ts#a", "u.ts#ab"]) },
+      { relativePath: "types.ts", name: "Dead", lines: c(2, 0, 0), usedBy: new Set(["u.ts#dead"]) },
+    ],
+    featuresByUnit: reachMap({ "u.ts#a": ["A"], "u.ts#ab": ["A", "B"] }),
+    reachedCountByFeature: new Map([["A", 2], ["B", 1]]),
+  });
+  const [a, b] = result.features;
+  // 宣言の 10 行は A 4 + 2、B 2、残り 2。宣言の外の 2 行（取り込みなど）は、その比率で分ける
+  assert.deepEqual(s(a!.implicit), ["36/5", "2", "3/5"]);
+  assert.deepEqual(s(b!.implicit), ["12/5", "0", "1/5"]);
+  assert.deepEqual(s(result.buckets.NO_UNIT), ["12/5", "0", "1/5"]);
+  assert.deepEqual(s(a!.direct), ["2", "0", "0"]);
+  assert.deepEqual(s(a!.allocated), ["1", "0", "0"]);
+  assert.deepEqual(result.unreachedFiles.map((f) => f.relativePath), ["u.ts"]);
+  assert.equal(reconcile(result).status, "OK");
+});
+
 test("未到達のファイルは未到達の code の多い順（同じなら comment・blank・相対パスの順）に並び、合計は未到達の枠と一致する", () => {
   const file = (name: string, code: number, comment: number) => ({ relativePath: name, parseStatus: "PARSED" as const, totals: c(code, comment, 0), outside: c(0, 0, 0), unattributed: c(0, 0, 0) });
   const unit = (file: string, name: string, code: number, comment = 0) => ({ signature: `${file}#${name}`, relativePath: file, inUnit: c(code, comment, 0) });

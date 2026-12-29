@@ -42,9 +42,7 @@ export function moduleValueOf(node: ts.Node): ModuleValue | undefined {
  */
 export class ModuleReferences {
   private readonly ctx: AnalysisContext;
-  private identifiers: Map<string, ModuleReference[]> | undefined;
-  /** もとの名前 → 取り込み・エクスポートで変えた名前（既定のエクスポートは default）。 */
-  private readonly renamed = new Map<string, string[]>();
+  private collected: CollectedIdentifiers | undefined;
   private readonly cache = new Map<ts.Node, ModuleReference[]>();
 
   constructor(ctx: AnalysisContext) {
@@ -55,10 +53,10 @@ export class ModuleReferences {
   referencesOf(value: ModuleValue): ModuleReference[] {
     const cached = this.cache.get(value);
     if (cached) return cached;
-    const identifiers = (this.identifiers ??= this.collect());
+    const { identifiers, renamed } = (this.collected ??= collectIdentifiers(this.ctx, { types: false }));
     // 集合に足しながら回すので、付け替えた名前をさらに付け替えたものもたどる。
     const names = new Set([ts.isExportAssignment(value) ? "default" : (value.name as ts.Identifier).text]);
-    for (const n of names) for (const to of this.renamed.get(n) ?? []) names.add(to);
+    for (const n of names) for (const to of renamed.get(n) ?? []) names.add(to);
     const out: ModuleReference[] = [];
     for (const name of names) for (const r of identifiers.get(name) ?? []) if (this.pointsTo(r.node, value)) out.push(r);
     this.cache.set(value, out);
@@ -76,29 +74,42 @@ export class ModuleReferences {
       return false;
     }
   }
+}
 
-  /** すべてのファイルの、式の中の識別子を名前ごとに集める。あわせて、取り込みとエクスポートでの名前の付け替えを覚える。 */
-  private collect(): Map<string, ModuleReference[]> {
-    const out = new Map<string, ModuleReference[]>();
-    const push = <T>(map: Map<string, T[]>, key: string, v: T): void => {
-      const list = map.get(key);
-      if (list) list.push(v);
-      else map.set(key, [v]);
+export interface CollectedIdentifiers {
+  /** 名前 → その名前の識別子。取り込みとエクスポートの文の中のものは含まない。 */
+  identifiers: Map<string, ModuleReference[]>;
+  /** もとの名前 → 取り込み・エクスポートで変えた名前（既定のエクスポートは default）。 */
+  renamed: Map<string, string[]>;
+  /** モジュール全体に付けた名前（`import * as types` の types）。 */
+  namespaces: Set<string>;
+}
+
+/** すべてのファイルの識別子を名前ごとに集める。型の中のものは、types が真のときだけ含む。 */
+export function collectIdentifiers(ctx: AnalysisContext, options: { types: boolean }): CollectedIdentifiers {
+  const identifiers = new Map<string, ModuleReference[]>();
+  const renamed = new Map<string, string[]>();
+  const namespaces = new Set<string>();
+  const push = <T>(map: Map<string, T[]>, key: string, v: T): void => {
+    const list = map.get(key);
+    if (list) list.push(v);
+    else map.set(key, [v]);
+  };
+  const renames = (n: ts.Node): void => {
+    if (ts.isImportClause(n) && n.name) push(renamed, "default", n.name.text);
+    if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && n.propertyName) push(renamed, n.propertyName.text, n.name.text);
+    if ((ts.isNamespaceImport(n) || ts.isNamespaceExport(n)) && ts.isIdentifier(n.name)) namespaces.add(n.name.text);
+    n.forEachChild(renames);
+  };
+  const isType = (n: ts.Node): boolean => ts.isTypeNode(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n);
+  for (const { relativePath, sourceFile } of ctx.sourceFiles) {
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) renames(n);
+      else if (ts.isExportAssignment(n) && ts.isIdentifier(n.expression)) push(renamed, n.expression.text, "default");
+      else if (ts.isIdentifier(n)) push(identifiers, n.text, { node: n, relativePath });
+      else if (options.types || !isType(n)) n.forEachChild(visit);
     };
-    const renames = (n: ts.Node): void => {
-      if (ts.isImportClause(n) && n.name) push(this.renamed, "default", n.name.text);
-      if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && n.propertyName) push(this.renamed, n.propertyName.text, n.name.text);
-      n.forEachChild(renames);
-    };
-    for (const { relativePath, sourceFile } of this.ctx.sourceFiles) {
-      const visit = (n: ts.Node): void => {
-        if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) renames(n);
-        else if (ts.isExportAssignment(n) && ts.isIdentifier(n.expression)) push(this.renamed, n.expression.text, "default");
-        else if (ts.isIdentifier(n)) push(out, n.text, { node: n, relativePath });
-        else if (!ts.isTypeNode(n) && !ts.isInterfaceDeclaration(n) && !ts.isTypeAliasDeclaration(n)) n.forEachChild(visit);
-      };
-      sourceFile.forEachChild(visit);
-    }
-    return out;
+    sourceFile.forEachChild(visit);
   }
+  return { identifiers, renamed, namespaces };
 }

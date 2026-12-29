@@ -18,6 +18,7 @@ import type { FractionTriple } from "../core/fraction.ts";
 import { roundHalfUpHundredths } from "../core/display.ts";
 import { InternalError } from "../core/errors.ts";
 import { compareStrings } from "../scan/project.ts";
+import type { DeclaredLines } from "../graph/declaredLines.ts";
 import type { LineCounts } from "../measure/lines.ts";
 import type { ParseStatus } from "../measure/units.ts";
 
@@ -40,6 +41,8 @@ export interface AllocationInput {
     unattributed: LineCounts;
   }[];
   units: readonly { signature: string; relativePath: string; inUnit: LineCounts }[];
+  /** 単位が 1 つもないファイルの宣言・文言ごとの行と、それを使う単位のシグネチャ。 */
+  declaredLines?: readonly DeclaredLines[];
   /** シグネチャから、到達した機能の集合へ。 */
   featuresByUnit: ReadonlyMap<string, ReadonlySet<string>>;
   reachedCountByFeature: ReadonlyMap<string, number>;
@@ -50,7 +53,7 @@ export interface FeatureTotals {
   total: FractionTriple;
   direct: FractionTriple;
   allocated: FractionTriple;
-  /** 暗黙の紐づけ。この作業では作らず常に 0。 */
+  /** 暗黙の紐づけ。単位が 1 つもないファイルの行のうち、使う単位から機能を決めた分（呼び出しで到達したものではない）。 */
   implicit: FractionTriple;
   reachedUnitCount: number;
 }
@@ -97,7 +100,7 @@ function single(key: LineKey, v: Fraction): FractionTriple {
 
 /**
  * EQUAL_REACH の按分（FR6.1〜FR6.3）。ファイルを相対パスの辞書順に、
- * 解析不可 → 未帰属 → 単位なし → 単位 → 単位の外の比率 の順で行き先を決め、正確な分数で足す。
+ * 解析不可 → 未帰属 → 単位（単位がなければ宣言） → 単位の外の比率 の順で行き先を決め、正確な分数で足す。
  */
 export function allocate(input: AllocationInput): AllocationResult {
   const featureIds = [...input.featureIds].sort(compareStrings);
@@ -120,11 +123,12 @@ export function allocate(input: AllocationInput): AllocationResult {
     if (!f) throw new InternalError(`reach refers to unknown feature: ${id}`);
     return f;
   };
-  const toFeature = (id: string, t: FractionTriple, kind: "DIRECT" | "ALLOCATED"): void => {
+  const toFeature = (id: string, t: FractionTriple, kind: "DIRECT" | "ALLOCATED" | "IMPLICIT"): void => {
     const f = featureOf(id);
     f.total = addTriple(f.total, t);
     if (kind === "DIRECT") f.direct = addTriple(f.direct, t);
-    else f.allocated = addTriple(f.allocated, t);
+    else if (kind === "ALLOCATED") f.allocated = addTriple(f.allocated, t);
+    else f.implicit = addTriple(f.implicit, t);
   };
 
   const unitsByFile = new Map<string, AllocationInput["units"][number][]>();
@@ -133,6 +137,16 @@ export function allocate(input: AllocationInput): AllocationResult {
     if (!list) unitsByFile.set(u.relativePath, (list = []));
     list.push(u);
   }
+
+  const declaredByFile = new Map<string, DeclaredLines[]>();
+  for (const d of input.declaredLines ?? []) {
+    const list = declaredByFile.get(d.relativePath);
+    if (list) list.push(d);
+    else declaredByFile.set(d.relativePath, [d]);
+  }
+  /** 単位のどれかに到達した機能（辞書順）。 */
+  const featuresReaching = (signatures: Iterable<string>): string[] =>
+    [...new Set([...signatures].flatMap((sig) => [...(input.featuresByUnit.get(sig) ?? [])]))].sort(compareStrings);
 
   const unreachedFiles: UnreachedFile[] = [];
   const files = [...input.files].sort((a, b) => compareStrings(a.relativePath, b.relativePath));
@@ -145,43 +159,46 @@ export function allocate(input: AllocationInput): AllocationResult {
     buckets.UNATTRIBUTED = addTriple(buckets.UNATTRIBUTED, tripleOf(file.unattributed));
 
     const units = [...(unitsByFile.get(file.relativePath) ?? [])].sort((a, b) => compareStrings(a.signature, b.signature));
-    if (units.length === 0) {
-      buckets.NO_UNIT = addTriple(buckets.NO_UNIT, tripleOf(file.outside));
-      continue;
-    }
+    // 単位が 1 つもなければ、宣言と文言を単位の代わりにする。呼び出しで到達したものではないので、内訳は暗黙の紐づけにする。
+    const unitless = units.length === 0;
+    const parts = unitless
+      ? (declaredByFile.get(file.relativePath) ?? []).map((d) => ({ name: d.name, lines: d.lines, reached: featuresReaching(d.usedBy) }))
+      : units.map((u) => ({ name: u.signature.slice(u.relativePath.length + 1), lines: u.inUnit, reached: featuresReaching([u.signature]) }));
 
-    let unreached = zeroTriple();
-    const unreachedUnits: string[] = [];
-    // 単位の行。行き先ごとの合計 S_k を単位の外の比率の元として覚える（鍵は "F:<featureId>" か "B:UNREACHED"）。
+    // どの機能のものでもない行。単位があれば未到達、なければ単位なしの枠に入る。
+    let left = zeroTriple();
+    const leftNames: string[] = [];
+    // 単位の行。行き先ごとの合計 S_k を単位の外の比率の元として覚える（鍵は "F:<featureId>" か "LEFT"）。
     const s = new Map<string, FractionTriple>();
     const addS = (k: string, t: FractionTriple): void => {
       s.set(k, addTriple(s.get(k) ?? zeroTriple(), t));
     };
     const m = { code: 0, comment: 0, blank: 0 };
-    for (const u of units) {
-      for (const k of LINE_KEYS) m[k] += u.inUnit[k];
-      const inUnit = tripleOf(u.inUnit);
-      const reached = [...(input.featuresByUnit.get(u.signature) ?? [])].sort(compareStrings);
+    for (const { name, lines, reached } of parts) {
+      for (const k of LINE_KEYS) m[k] += lines[k];
+      const inPart = tripleOf(lines);
       if (reached.length === 0) {
-        unreached = addTriple(unreached, inUnit);
-        unreachedUnits.push(u.signature.slice(u.relativePath.length + 1));
-        addS("B:UNREACHED", inUnit);
+        left = addTriple(left, inPart);
+        leftNames.push(name);
+        addS("LEFT", inPart);
         continue;
       }
-      const share = scale(inUnit, Fraction.of(1, reached.length));
+      const share = scale(inPart, Fraction.of(1, reached.length));
       for (const id of reached) {
-        toFeature(id, share, reached.length === 1 ? "DIRECT" : "ALLOCATED");
+        toFeature(id, share, unitless ? "IMPLICIT" : reached.length === 1 ? "DIRECT" : "ALLOCATED");
         addS(`F:${id}`, share);
       }
     }
 
     // 単位の外の行：行の種類ごとに、単位の行が各行き先に入った比率で分ける。
     for (const key of LINE_KEYS) {
-      const n = file.outside[key];
+      // 単位が 1 つもないファイルの outside は、宣言の行も含んでいる。
+      const n = file.outside[key] - (unitless ? m[key] : 0);
+      if (n < 0) throw new InternalError(`declared lines exceed file: ${file.relativePath}`);
       if (n === 0) continue;
       const base: LineKey | undefined = m[key] > 0 ? key : m.code > 0 ? "code" : undefined;
       if (base === undefined) {
-        unreached = addTriple(unreached, single(key, Fraction.of(n)));
+        left = addTriple(left, single(key, Fraction.of(n)));
         continue;
       }
       const mb = Fraction.of(m[base]);
@@ -189,12 +206,16 @@ export function allocate(input: AllocationInput): AllocationResult {
         const skb = sk[base];
         if (skb.isZero()) continue;
         const part = single(key, Fraction.of(n).mul(skb).div(mb));
-        if (target === "B:UNREACHED") unreached = addTriple(unreached, part);
-        else toFeature(target.slice(2), part, "ALLOCATED");
+        if (target === "LEFT") left = addTriple(left, part);
+        else toFeature(target.slice(2), part, unitless ? "IMPLICIT" : "ALLOCATED");
       }
     }
-    buckets.UNREACHED = addTriple(buckets.UNREACHED, unreached);
-    if (!isZeroTriple(unreached)) unreachedFiles.push({ relativePath: file.relativePath, unreached, fileCode: file.totals.code, unreachedUnits, unitCount: units.length });
+    if (unitless) {
+      buckets.NO_UNIT = addTriple(buckets.NO_UNIT, left);
+      continue;
+    }
+    buckets.UNREACHED = addTriple(buckets.UNREACHED, left);
+    if (!isZeroTriple(left)) unreachedFiles.push({ relativePath: file.relativePath, unreached: left, fileCode: file.totals.code, unreachedUnits: leftNames, unitCount: units.length });
   }
   // files は相対パスの順なので、行の数がすべて同じものは相対パスの順のまま残る（安定な並べ替え）。
   unreachedFiles.sort(({ unreached: a }, { unreached: b }) => b.code.compare(a.code) || b.comment.compare(a.comment) || b.blank.compare(a.blank));

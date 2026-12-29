@@ -27,6 +27,7 @@ import type { ExcludePattern } from "./scan/exclude.ts";
 import { readSource } from "./measure/lines.ts";
 import { measureFile } from "./measure/units.ts";
 import { buildCallGraph, createAnalysisContext } from "./graph/callGraph.ts";
+import { collectDeclaredLines } from "./graph/declaredLines.ts";
 import { readRoutes } from "./graph/routes.ts";
 import { checkExcludedEntryPoints, checkRouteCoverage, computeReach, routeComponentNames } from "./reach/reach.ts";
 import { allocate, reconcile } from "./allocation/allocate.ts";
@@ -193,6 +194,7 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
 
     // ② 到達解析
     const graph = buildCallGraph(ctx, routeTable.excludedNodeKeys);
+    const declaredLines = collectDeclaredLines(ctx);
     ctx.dispose();
     const unitSignatures = new Set(measurements.flatMap((m) => m.units.map((u) => u.signature)));
     const reach = computeReach(definition.features, routeTable.routes, graph.callSites, unitSignatures, excludedFiles);
@@ -231,6 +233,7 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
         featureIds: definition.features.map((f) => f.featureId),
         files: measurements,
         units: allUnits,
+        declaredLines,
         featuresByUnit: reach.featuresByUnit,
         reachedCountByFeature: reach.reachedCountByFeature,
       }),

@@ -124,8 +124,11 @@ test("フィクスチャで終了コード 0・総量の整合 OK・report.md �
       const cells = row.split("|").map((c) => c.trim()).filter((c) => c !== "");
       const [, , total, direct, allocated, implicit] = cells;
       assert.ok(parse(direct!).add(parse(allocated!)).add(parse(implicit!)).equals(parse(total!)), row);
-      assert.equal(implicit, "0");
     }
+    // 型だけのファイル（models.ts）は、Order を使う ORDERS と Customer を使う CUSTOMERS に、宣言ごとに入る
+    const implicitOf = (feature: string): string[] => rows.filter((l) => l.startsWith(`| ${feature} |`)).map((l) => l.split("|")[6]!.trim());
+    assert.deepEqual(implicitOf("ORDERS"), ["4", "1", "1"]);
+    assert.deepEqual(implicitOf("CUSTOMERS"), ["3", "0", "1"]);
     // 画面 → 子のコンポーネント・ハンドラーの関数・共有のフックへの到達（ORDERS は 7 単位、CUSTOMERS は 5 単位）
     assert.match(report, /\| ORDERS \| 受注一覧 \|( [^|]+ \|){6} 7 \|/);
     assert.match(report, /\| CUSTOMERS \| 顧客一覧 \|( [^|]+ \|){6} 5 \|/);

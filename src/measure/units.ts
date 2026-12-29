@@ -36,6 +36,9 @@ export interface Unit {
   inUnit: LineCounts;
 }
 
+/** 行の持ち主になる範囲。単位のほか、単位のないファイルの宣言にも使う。 */
+export type LineOwner = Pick<Unit, "signature" | "startPos" | "startLine" | "endLine" | "inUnit">;
+
 /** 最上位のクラス。`new C()` と `<C />` の呼び出し先を決めるのに使う。 */
 export interface ClassInfo {
   relativePath: string;
@@ -311,10 +314,10 @@ export function measureFile(relativePath: string, decoded: DecodedSource): FileM
  * 行の帰属（FR3.6）。持ち主は、その行を範囲に含む単位のうち最も前に始まるもの。
  * 持ち主のないコメント行・空行は、後ろで最初に出てくる「持ち主のある行」か「持ち主のない CODE の行」と同じ帰属先にする。
  */
-function attributeLines(profile: FileLineProfile, units: Unit[]): { outside: LineCounts; unattributed: LineCounts } {
+export function attributeLines(profile: FileLineProfile, units: readonly LineOwner[]): { outside: LineCounts; unattributed: LineCounts } {
   const lineCount = profile.lineClasses.length;
   const ordered = [...units].sort((a, b) => a.startPos - b.startPos);
-  const owner: (Unit | undefined)[] = new Array(lineCount).fill(undefined);
+  const owner: (LineOwner | undefined)[] = new Array(lineCount).fill(undefined);
   for (const u of ordered) {
     if (u.endLine > lineCount) throw new InternalError(`unit range exceeds file: ${u.signature}`);
     for (let line = u.startLine; line <= u.endLine; line++) {
@@ -324,11 +327,11 @@ function attributeLines(profile: FileLineProfile, units: Unit[]): { outside: Lin
   const outside = zeroCounts();
   const unattributed = zeroCounts();
   // 後ろから前へ。next は「後ろで最初に出てくる帰属先」（undefined は未帰属、"OUTSIDE" は単位の外）。
-  let next: Unit | "OUTSIDE" | undefined = undefined;
+  let next: LineOwner | "OUTSIDE" | undefined = undefined;
   for (let i = lineCount - 1; i >= 0; i--) {
     const cls = profile.lineClasses[i]!;
     const o = owner[i];
-    let target: Unit | "OUTSIDE" | undefined;
+    let target: LineOwner | "OUTSIDE" | undefined;
     if (o !== undefined) {
       target = o;
       next = o;
