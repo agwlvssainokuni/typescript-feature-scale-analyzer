@@ -593,6 +593,33 @@ export class Resolver {
     }
   }
 
+  /**
+   * `lazy(() => import("./x"))` の import() が読む単位。モジュールの既定のエクスポートか、
+   * `.then((m) => ({ default: m.Page }))` で選んだもの。
+   */
+  resolveLazyImport(lazyCall: ts.CallExpression): Unit | undefined {
+    let picked: ts.Expression | undefined;
+    let specifier: ts.Expression | undefined;
+    const visit = (n: ts.Node): void => {
+      if (ts.isPropertyAssignment(n) && ts.isIdentifier(n.name) && n.name.text === "default") picked ??= n.initializer;
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) specifier ??= n.arguments[0];
+      n.forEachChild(visit);
+    };
+    lazyCall.forEachChild(visit);
+    if (picked) return this.resolveReference(picked);
+    if (!specifier) return undefined;
+    try {
+      const module = this.ctx.checker.getSymbolAtLocation(specifier);
+      let symbol = module && [...this.ctx.checker.getExportsOfModule(module)].find((s) => s.name === "default");
+      if (symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = this.ctx.checker.getAliasedSymbol(symbol);
+      const decls = ts.declarationsOf(symbol);
+      const r = decls.length > 0 ? this.fromDeclarations(decls, "JSX") : undefined;
+      return r?.kind === "UNIT" ? r.unit : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** タグの宣言が、計測の対象のファイルにあるか（単位に当たるかは問わない）。 */
   isDeclaredInTarget(tag: ts.JsxTagNameExpression): boolean {
     try {
@@ -687,7 +714,7 @@ export function expressionText(node: ts.Node, sf: ts.SourceFile): string {
 }
 
 /** 単位の範囲から、位置を含む単位を探す。 */
-function ownerOf(units: readonly Unit[], pos: number): Unit | undefined {
+export function ownerOf(units: readonly Unit[], pos: number): Unit | undefined {
   for (const u of units) if (u.startPos <= pos && pos < u.endPos) return u;
   return undefined;
 }

@@ -502,3 +502,101 @@ test("包んだ中の部品が単位に当たらないときは、包む部品�
   ]);
   assert.equal(describeWarning(warnings[0]!), "ルートの element の中の部品 Lazy が単位に当たりません");
 });
+
+const NESTED_PAGES = ["Home", "Login", "MockLogin", "Users", "UserDetail", "Orders", "Items"].map((n) => `export function ${n}() { return null; }`).join("\n");
+
+test("入れ子の <Routes> のパスを、描く側のルート（末尾が *）のパスとつなぐ：間の部品・lazy・条件に書いた <Route>・何段でも", () => {
+  const { routes, graph } = analyze({
+    "src/pages.tsx": NESTED_PAGES,
+    "src/mocks.tsx": [
+      'import { Routes, Route } from "react-router";',
+      'import { Home, MockLogin } from "./pages";',
+      "export default function Mocks() { return <Routes><Route index element={<Home />} /><Route path=\"login\" element={<MockLogin />} /></Routes>; }",
+    ].join("\n"),
+    "src/admin.tsx": [
+      'import { Routes, Route } from "react-router";',
+      'import { UserDetail, Users } from "./pages";',
+      "function Frame(props: { children?: unknown }) { return <main>{props.children as never}</main>; }",
+      "function UserRoutes() { return <Routes><Route index element={<Users />} /><Route path=\"/detail\" element={<UserDetail />} /></Routes>; }",
+      'export function Admin() { return <Frame><Routes><Route path="users/*" element={<UserRoutes />} /></Routes></Frame>; }',
+    ].join("\n"),
+    "src/App.tsx": [
+      'import { lazy, Suspense } from "react";',
+      'import { Routes, Route } from "react-router";',
+      'import { Login } from "./pages";',
+      "declare const DEV: boolean;",
+      'const Mocks = DEV ? lazy(() => import("./mocks")) : null;',
+      'const Admin = lazy(() => import("./admin").then((m) => ({ default: m.Admin })));',
+      "export function App() {",
+      "  return (",
+      "    <Routes>",
+      '      <Route path="/login" element={<Login />} />',
+      '      {Mocks ? (<Route path="/mock/*" element={<Suspense fallback={null}><Mocks /></Suspense>} />) : null}',
+      '      <>{DEV && <Route path="/org/:id/admin/*" element={<Admin />} />}</>',
+      "    </Routes>",
+      "  );",
+      "}",
+    ].join("\n"),
+  });
+  assert.deepEqual(
+    routes.routes.map((r) => [r.path, r.elementUnits.map((u) => u.name).join()]),
+    [
+      ["/login", "Login"],
+      ["/mock", "Home"],
+      ["/mock/*", ""],
+      ["/mock/login", "MockLogin"],
+      ["/org/:id/admin/*", ""],
+      ["/org/:id/admin/users", "Users"],
+      ["/org/:id/admin/users/*", "UserRoutes"],
+      ["/org/:id/admin/users/detail", "UserDetail"],
+    ],
+  );
+  // 同じ名前のパスでも、モックの画面は本物の画面の機能に混ざらない
+  const reach = computeReach([{ featureId: "LOGIN", description: undefined, routes: [{ path: "/login", line: 1 }] }], routes.routes, graph.callSites);
+  assert.deepEqual(reach.reaches.map((r) => r.signature), ["src/pages.tsx#Login"]);
+});
+
+test("入れ子の <Routes> を 2 か所から描けば両方のパスになり、描く側が分からない・* のないものは今までどおり根から読む", () => {
+  const { routes } = analyze({
+    "src/pages.tsx": NESTED_PAGES,
+    "src/App.tsx": [
+      'import { createBrowserRouter, Routes, Route } from "react-router";',
+      'import { Home, Items, Login, Orders, Users } from "./pages";',
+      "export function Shared() { return <Routes><Route path=\"items\" element={<Items />} /></Routes>; }",
+      "export function Alone() { return <Routes><Route path=\"alone\" element={<Home />} /></Routes>; }",
+      "export function Exact() { return <Routes><Route path=\"exact\" element={<Home />} /></Routes>; }",
+      // 自分自身を描く <Routes> でも止まる
+      "export function Loop() { return <Routes><Route path=\"loop/*\" element={<Loop />} /></Routes>; }",
+      "export function App() {",
+      "  return (",
+      "    <Routes>",
+      '      <Route path="a/*" element={<Shared />} />',
+      '      <Route path="b/*" element={<Shared />} />',
+      '      <Route path="c" element={<Exact />} />',
+      // element の中に直に書いた <Routes>。中の画面は、外側のルートの起点にしない
+      '      <Route path="d/*" element={<div><Users /><Routes><Route path="orders" element={<Orders />} /></Routes></div>} />',
+      '      <Route path="*" element={<Login />} />',
+      "    </Routes>",
+      "  );",
+      "}",
+      'export const router = createBrowserRouter([{ path: "*", element: <App /> }]);',
+    ].join("\n"),
+  });
+  assert.deepEqual(
+    routes.routes.map((r) => [r.path, r.elementUnits.map((u) => u.name).join()]),
+    [
+      ["/*", "Login"],
+      ["/*", "App"],
+      ["/a/*", "Shared"],
+      ["/a/items", "Items"],
+      ["/alone", "Home"],
+      ["/b/*", "Shared"],
+      ["/b/items", "Items"],
+      ["/c", "Exact"],
+      ["/d/*", "Users"],
+      ["/d/orders", "Orders"],
+      ["/exact", "Home"],
+      ["/loop/*", "Loop"],
+    ],
+  );
+});

@@ -18,7 +18,7 @@ import { compareStrings } from "../scan/project.ts";
 import { lineOfPosition } from "../measure/lines.ts";
 import { nodeKey } from "../measure/units.ts";
 import type { Unit } from "../measure/units.ts";
-import { Resolver, expressionText, isIntrinsicTag } from "./callGraph.ts";
+import { Resolver, expressionText, isIntrinsicTag, ownerOf } from "./callGraph.ts";
 import type { AnalysisContext } from "./callGraph.ts";
 import { stripExpression } from "./flowIndex.ts";
 
@@ -43,6 +43,14 @@ export interface RouteTable {
   routes: RouteEntry[];
   /** ルートの定義の element の JSX の節の鍵。呼び出し箇所に数えない（FR4.6）。 */
   excludedNodeKeys: Set<string>;
+}
+
+/** 定義に書いた 1 件のルート。path は、このルートを書いたまとまりの中でのパス。 */
+interface WrittenRoute {
+  /** path のないレイアウトのルートは undefined。 */
+  path: string | undefined;
+  at: ts.Node;
+  element: ts.Expression | undefined;
 }
 
 const ROUTER_FACTORIES = new Set(["createBrowserRouter", "createHashRouter", "createMemoryRouter"]);
@@ -70,6 +78,19 @@ function calleeName(e: ts.Expression): string | undefined {
 
 function jsxTagName(e: ts.JsxElement | ts.JsxSelfClosingElement): ts.JsxTagNameExpression {
   return ts.isJsxElement(e) ? e.openingElement.tagName : e.tagName;
+}
+
+/** 入れ子の <Routes> を置けるルート（末尾が *）の、中の <Routes> の基準になるパス。それ以外は undefined。 */
+function nestedBaseOf(routePath: string): string | undefined {
+  return routePath.endsWith("/*") ? routePath.slice(0, -2) : undefined;
+}
+
+function isComponentTag(node: ts.Node): node is ts.JsxOpeningElement | ts.JsxSelfClosingElement {
+  return (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && !isIntrinsicTag(node.tagName);
+}
+
+function isRoutesElement(node: ts.Node): node is ts.JsxElement {
+  return ts.isJsxElement(node) && tagText(node.openingElement.tagName) === "Routes";
 }
 
 function isJsx(node: ts.Node): boolean {
@@ -100,6 +121,7 @@ function initializerOf(checker: ts.Checker, e: ts.Identifier | ts.PropertyAccess
  * 対象のファイルから React Router のルート定義を読み取る（FR5.1）。
  * 配列・ルートのオブジェクト・パス・element は、その場に書いたもののほか、const の変数とオブジェクトのプロパティを
  * 通したもの（別のファイルから取り込んだものを含む）も読む。引数・let・関数の戻り値のように、値が 1 つに決まらないものは読まない。
+ * 入れ子の <Routes> のパスは、それを描く側のルート（`/admin/*` のように末尾が * のもの）のパスとつなぐ。
  */
 export function readRoutes(ctx: AnalysisContext): RouteTable {
   const resolver = new Resolver(ctx);
@@ -160,6 +182,22 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     return e;
   };
 
+  /** 節そのもの（子孫は含まない）が使う単位。 */
+  const usedUnitsOf = (node: ts.Node): Unit[] => {
+    const out: (Unit | undefined)[] = [];
+    if (isComponentTag(node)) {
+      const r = resolver.resolveCallee(node.tagName, "JSX");
+      if (r.kind === "UNIT") out.push(r.unit);
+    } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      const r = resolver.resolveCallee(node.expression, ts.isNewExpression(node) ? "NEW" : "CALL");
+      if (r.kind === "UNIT") out.push(r.unit);
+      for (const a of node.arguments ?? []) out.push(resolver.resolveReference(a));
+    } else if (ts.isJsxAttribute(node) && node.initializer && ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+      out.push(resolver.resolveReference(node.initializer.expression));
+    }
+    return out.filter((u) => u !== undefined);
+  };
+
   /**
    * element の式が使う単位を集める。式全体をそのルートの画面を描くコードとみなし、呼び出しのグラフと同じ規則で読む
    * （JSX の要素・呼び出し・new・引数と属性の値にある単位の参照）。包む部品だけでなく、中の画面も起点になる。
@@ -168,41 +206,30 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     const units = new Set<Unit>();
     const nonUnitTags = new Set<string>();
     let excludedFile: string | undefined;
-    const reference = (e: ts.Expression): void => {
-      const unit = resolver.resolveReference(e);
-      if (unit) units.add(unit);
-    };
     if (element) {
       walkElement(element, (node, inAttribute) => {
-        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-          const tag = node.tagName;
-          if (isIntrinsicTag(tag)) return;
-          const r = resolver.resolveCallee(tag, "JSX");
-          if (r.kind === "UNIT") units.add(r.unit);
-          else if (!inAttribute) {
-            // 属性に書いた部品（読み込み中の表示など）は画面そのものではないので、当たらなくても誤りや警告にしない。
-            excludedFile ??= resolver.excludedFileOf(tag);
-            if (resolver.isDeclaredInTarget(tag)) nonUnitTags.add(expressionText(tag, tag.getSourceFile()));
-          }
-        } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-          const r = resolver.resolveCallee(node.expression, ts.isNewExpression(node) ? "NEW" : "CALL");
-          if (r.kind === "UNIT") units.add(r.unit);
-          node.arguments?.forEach(reference);
-        } else if (ts.isJsxAttribute(node) && node.initializer && ts.isJsxExpression(node.initializer) && node.initializer.expression) {
-          reference(node.initializer.expression);
-        }
+        const used = usedUnitsOf(node);
+        for (const u of used) units.add(u);
+        // 属性に書いた部品（読み込み中の表示など）は画面そのものではないので、当たらなくても誤りや警告にしない。
+        if (used.length > 0 || inAttribute || !isComponentTag(node)) return;
+        excludedFile ??= resolver.excludedFileOf(node.tagName);
+        if (resolver.isDeclaredInTarget(node.tagName)) nonUnitTags.add(expressionText(node.tagName, node.getSourceFile()));
       });
     }
     return { units: [...units], nonUnitTags: [...nonUnitTags], excludedFile };
   };
 
-  /** element の式とその子孫を、書いた順にたどる。`{page}` のように変数で置いた JSX は、その値の中もたどる。 */
+  /**
+   * element の式とその子孫を、書いた順にたどる。`{page}` のように変数で置いた JSX は、その値の中もたどる。
+   * 中に直に書いた <Routes> の画面は入れ子のルートのものなので、<Routes> の節で止める。
+   */
   const walkElement = (element: ts.Expression, visit: (node: ts.Node, inAttribute: boolean) => void): void => {
     const visited = new Set<ts.Node>();
     const walk = (node: ts.Node, inAttribute: boolean): void => {
       if (visited.has(node)) return;
       visited.add(node);
       visit(node, inAttribute);
+      if (isRoutesElement(node)) return;
       const inside = inAttribute || ts.isJsxAttributes(node);
       if (ts.isJsxExpression(node) && node.expression) {
         const value = valueOf(node.expression);
@@ -214,13 +241,13 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
   };
 
   // オブジェクトの配列の書き方。outer は読んでいる途中の配列（互いを含む配列で止まるため）。
-  const readObjectRoutes = (routesExpression: ts.Expression, parent: string, outer: readonly ts.Node[] = []): void => {
+  const readObjectRoutes = (out: WrittenRoute[], routesExpression: ts.Expression, parent: string, outer: readonly ts.Node[] = []): void => {
     const array = valueOf(routesExpression);
     if (!ts.isArrayLiteralExpression(array) || outer.includes(array)) return;
     const inside = [...outer, array];
     for (const item of array.elements) {
       if (ts.isSpreadElement(item)) {
-        readObjectRoutes(item.expression, parent, inside);
+        readObjectRoutes(out, item.expression, parent, inside);
         continue;
       }
       const obj = valueOf(item);
@@ -242,8 +269,8 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
       }
       // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
       const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
-      if (own !== undefined) addRoute(own, obj, element);
-      if (children) readObjectRoutes(children, own ?? parent, inside);
+      out.push({ path: own, at: obj, element });
+      if (children) readObjectRoutes(out, children, own ?? parent, inside);
     }
   };
 
@@ -255,9 +282,18 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     }
     return undefined;
   };
-  const readJsxRoutes = (children: ts.NodeArray<ts.JsxChild>, parent: string): void => {
-    for (const child of children) {
-      if (!ts.isJsxElement(child) && !ts.isJsxSelfClosingElement(child)) continue;
+  /** <Routes>・<Route> の子に書いた要素。<>…</> の中と、`{DEV ? <Route/> : null}`・`{DEV && <Route/>}`・変数で置いたものを含む。 */
+  const routeElementsIn = (node: ts.Node): (ts.JsxElement | ts.JsxSelfClosingElement)[] => {
+    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) return [node];
+    if (ts.isJsxFragment(node)) return node.children.flatMap(routeElementsIn);
+    if (ts.isJsxExpression(node)) return node.expression ? routeElementsIn(valueOf(node.expression)) : [];
+    if (ts.isParenthesizedExpression(node)) return routeElementsIn(node.expression);
+    if (ts.isConditionalExpression(node)) return [node.whenTrue, node.whenFalse].flatMap(routeElementsIn);
+    if (ts.isBinaryExpression(node)) return [node.left, node.right].flatMap(routeElementsIn);
+    return [];
+  };
+  const readJsxRoutes = (out: WrittenRoute[], children: ts.NodeArray<ts.JsxChild>, parent: string): void => {
+    for (const child of children.flatMap(routeElementsIn)) {
       if (tagText(jsxTagName(child)) !== "Route") continue;
       let routePath: string | undefined;
       const pathAttr = attr(child, "path");
@@ -276,22 +312,104 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
       const element = elInit && ts.isJsxExpression(elInit) && elInit.expression ? excludeElement(elInit.expression) : undefined;
       // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
       const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
-      if (own !== undefined) addRoute(own, child, element);
-      if (ts.isJsxElement(child)) readJsxRoutes(child.children, own ?? parent);
+      out.push({ path: own, at: child, element });
+      if (ts.isJsxElement(child)) readJsxRoutes(out, child.children, own ?? parent);
     }
   };
 
+  /** ルートのまとまり。鍵は、ルータを作る呼び出しか <Routes> の節。 */
+  const groups = new Map<ts.Node, WrittenRoute[]>();
   const visit = (node: ts.Node): void => {
+    const written: WrittenRoute[] = [];
     if (ts.isCallExpression(node)) {
       const name = calleeName(node.expression);
       const first = node.arguments[0];
-      if (name && ROUTER_FACTORIES.has(name) && first) readObjectRoutes(first, "");
-    } else if (ts.isJsxElement(node) && tagText(node.openingElement.tagName) === "Routes") {
-      readJsxRoutes(node.children, "");
+      if (name && ROUTER_FACTORIES.has(name) && first) readObjectRoutes(written, first, "");
+    } else if (isRoutesElement(node)) {
+      readJsxRoutes(written, node.children, "");
     }
+    if (written.length > 0) groups.set(node, written);
     node.forEachChild(visit);
   };
   for (const { sourceFile } of ctx.sourceFiles) sourceFile.forEachChild(visit);
+
+  /** 単位ごとの、部品や関数を使う節と <Routes> の節。ルートの element の中は、そのルートのものなので含まない。 */
+  const nodesByUnit = new Map<Unit, ts.Node[]>();
+  const indexed = new Set<string>();
+  const nodesOf = (unit: Unit): readonly ts.Node[] => {
+    if (!indexed.has(unit.relativePath)) {
+      indexed.add(unit.relativePath);
+      const file = ctx.sourceFiles.find((f) => f.relativePath === unit.relativePath);
+      const collect = (node: ts.Node): void => {
+        if (excludedNodeKeys.has(nodeKey(unit.relativePath, node))) return;
+        if (groups.has(node) || isComponentTag(node) || ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isJsxAttribute(node)) {
+          const owner = ownerOf(file!.measurement.units, node.getStart(file!.sourceFile));
+          const nodes = owner && nodesByUnit.get(owner);
+          if (nodes) nodes.push(node);
+          else if (owner) nodesByUnit.set(owner, [node]);
+        }
+        node.forEachChild(collect);
+      };
+      file?.sourceFile.forEachChild(collect);
+    }
+    return nodesByUnit.get(unit) ?? [];
+  };
+
+  /** タグが `const Page = lazy(() => import("./Page"))` の Page なら、読み込む部品の単位（条件の中の lazy を含む）。 */
+  const lazyUnitOf = (tag: ts.JsxTagNameExpression): Unit | undefined => {
+    if (!ts.isIdentifier(tag)) return undefined;
+    const find = (n: ts.Node): Unit | undefined => {
+      if (ts.isCallExpression(n) && calleeName(n.expression) === "lazy") return resolver.resolveLazyImport(n);
+      return n.forEachChild(find);
+    };
+    const value = valueOf(tag);
+    return value === tag ? undefined : find(value);
+  };
+
+  /** element が描く部品をたどって見つかる <Routes>。 */
+  const nestedRoutesOf = (element: ts.Expression): Set<ts.Node> => {
+    const found = new Set<ts.Node>();
+    const units = new Set<Unit>();
+    const use = (node: ts.Node): void => {
+      if (isRoutesElement(node)) found.add(node);
+      const used = usedUnitsOf(node);
+      for (const u of used) units.add(u);
+      const lazy = used.length === 0 && isComponentTag(node) ? lazyUnitOf(node.tagName) : undefined;
+      if (lazy) units.add(lazy);
+    };
+    walkElement(element, use);
+    // 集合に足しながら回すので、部品が描く部品もたどる。
+    for (const u of units) nodesOf(u).forEach(use);
+    return found;
+  };
+
+  /** 末尾が * のルートから、その中で描く別のまとまりへ。まとまりが 1 つだけなら、つなぐ先はない。 */
+  const nested = new Map<WrittenRoute, ts.Node[]>();
+  const inner = new Set<ts.Node>();
+  if (groups.size > 1) {
+    for (const [group, written] of groups) {
+      for (const r of written) {
+        if (!r.element || r.path === undefined || nestedBaseOf(r.path) === undefined) continue;
+        const found = [...nestedRoutesOf(r.element)].filter((g) => g !== group && groups.has(g));
+        nested.set(r, found);
+        for (const g of found) inner.add(g);
+      }
+    }
+  }
+  const placed = new Set<ts.Node>();
+  const place = (group: ts.Node, base: string, outer: readonly ts.Node[]): void => {
+    placed.add(group);
+    for (const r of groups.get(group)!) {
+      if (r.path === undefined) continue;
+      const full = joinRoutePath(base, r.path);
+      addRoute(full, r.at, r.element);
+      // 互いを描くまとまりでは、読んでいる途中のものに戻らない。
+      for (const g of nested.get(r) ?? []) if (g !== group && !outer.includes(g)) place(g, nestedBaseOf(full)!, [...outer, group]);
+    }
+  };
+  for (const group of groups.keys()) if (!inner.has(group)) place(group, "", []);
+  // 互いを描くまとまりだけで輪になっていて、根が決まらないもの。落とさずに根から読む。
+  for (const group of groups.keys()) if (!placed.has(group)) place(group, "", []);
 
   routes.sort((a, b) => compareStrings(a.path, b.path) || compareStrings(a.relativePath, b.relativePath) || a.line - b.line);
   return { routes, excludedNodeKeys };
