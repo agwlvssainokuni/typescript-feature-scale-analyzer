@@ -1,3 +1,18 @@
+/*
+ * Copyright 2026 agwlvssainokuni
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 // このツールが使う Node.js の API だけの最小の型の宣言。
 // 計画の依存は typescript と yaml の 2 つだけで @types/node を入れないため、
 // 型の確かめ（tsc --noEmit）に要る分をここに置く。実行には影響しない（型だけ）。
