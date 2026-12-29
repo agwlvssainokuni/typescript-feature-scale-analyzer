@@ -9,6 +9,7 @@
 - **前の版**：コミット `b3a09f9`（作業を始める前）。`git worktree add .fsa-baseline b3a09f9` で取り出した。
 - **後の版**：作業ツリーの `src`（コミット `f8718b1` の時点）。
 - **命令**：`node samples/mastersmith2/compare.ts <mastersmith2>/frontend samples/mastersmith2/entrypoints.yaml`
+- **比べのスクリプト**：`compare.ts` は TypeScript 7 の版では動かないので、今の版からは消した。同じ比べをするときは、コミット `77bca25` を取り出して動かす。
 - **除外**：両方の版に、同じ段階（走査）で当てた。`e2e/**`、`vite.config.ts`、`vitest.config.ts`、`vitest.setup.ts`、`playwright.config.ts`、`playwright-secret-check-reporter.ts`、`src/**/testing/**`。`*.test.ts(x)` はツールが既定で外す。
 - **対象のファイル**：前・後とも 298 件で、一覧は一致した。
 
