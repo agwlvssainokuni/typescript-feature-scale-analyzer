@@ -23,6 +23,7 @@ import { lineOfPosition } from "../measure/lines.ts";
 import { nodeKey } from "../measure/units.ts";
 import type { ClassInfo, FileMeasurement, Unit } from "../measure/units.ts";
 import { FLOW_MAX_CANDIDATES, FlowIndex } from "./flowIndex.ts";
+import type { FlowValue } from "./flowIndex.ts";
 
 export type UnresolvedReason =
   | "RECEIVER_UNKNOWN"
@@ -51,6 +52,14 @@ export type ExpansionTargetKind = "INTERFACE_MEMBER" | "TYPE_MEMBER" | "VALUE_HO
 
 export type CallKind = "CALL" | "NEW" | "JSX" | "REFERENCE";
 
+/** 流れてきた関数の値の、渡され方の 1 つ。 */
+export interface Passing {
+  /** 値を書いた単位（渡した側）のシグネチャ。 */
+  by: string;
+  /** 値を引数か JSX の属性で直接受け取った単位のシグネチャ。直接渡していないか、単位でなければなし。 */
+  to?: string;
+}
+
 /** 単位から単位への、ソース上の 1 つの呼び出し。 */
 export interface CallSite {
   callerSignature: string;
@@ -59,6 +68,12 @@ export interface CallSite {
   line: number;
   column: number;
   kind: CallKind;
+  /**
+   * 呼び出し先が流れてきた関数の値のときの、渡され方（by・to の辞書順）。
+   * 共通部品が渡された関数を呼ぶ辺は、渡しうるすべての側へ張るので、到達はこれを見て、渡した側に届いた機能だけにたどらせる。
+   * ないときは条件のない辺（宣言から直に決まるもの・継承による広げ・モジュールの直下に書かれた値）。
+   */
+  passedBy?: readonly Passing[];
 }
 
 export interface UnresolvedCall {
@@ -88,8 +103,9 @@ export type Resolution =
   /**
    * 実装へ広げた結果（BR1.5・BR1.6）。units の各単位へ同じ位置の辺を作り、external を外部の呼び出しに数え、
    * reason があれば未解決も 1 件記録する（PARTIAL_FLOW は辺を作ったうえで記録する）。
+   * passedBy は、流れてきた値だけから候補になった単位の、値の渡され方（CallSite の passedBy）。
    */
-  | { kind: "EXPANDED"; units: Unit[]; external: number; reason: UnresolvedReason | undefined };
+  | { kind: "EXPANDED"; units: Unit[]; external: number; reason: UnresolvedReason | undefined; passedBy?: ReadonlyMap<Unit, readonly Passing[]> };
 
 /** 型チェッカーと、宣言から単位を引く索引。 */
 export interface AnalysisContext {
@@ -334,15 +350,47 @@ export class Resolver {
     }
     const direct = this.ctx.unitByDeclaration.get(key);
     if (direct) return direct;
+    return this.innermostUnitAt(rel, c.getStart());
+  }
+
+  /** ファイルの位置を含むいちばん内側の単位。単位の外（モジュールの直下など）なら undefined。 */
+  private innermostUnitAt(rel: string, pos: number): Unit | undefined {
     if (!this.unitsByFile) {
       this.unitsByFile = new Map(this.ctx.sourceFiles.map((s) => [s.relativePath, s.measurement.units]));
     }
-    const pos = c.getStart();
     let best: Unit | undefined;
     for (const u of this.unitsByFile.get(rel) ?? []) {
       if (u.startPos <= pos && pos < u.endPos && (!best || u.startPos > best.startPos || (u.startPos === best.startPos && u.endPos < best.endPos))) best = u;
     }
     return best;
+  }
+
+  /** 値の渡され方。値が単位の外（モジュールの直下など）に書かれていれば、渡した側がないので undefined。 */
+  private passingOf(v: FlowValue): Passing | undefined {
+    const by = this.innermostUnitAt(v.relativePath, v.pos);
+    if (!by) return undefined;
+    const to = this.receiverOf(v.node);
+    return to ? { by: by.signature, to: to.signature } : { by: by.signature };
+  }
+
+  /** 値を引数か JSX の属性で直接受け取る単位。引数・属性のオブジェクトのリテラルの中に書いた値も、直接渡したものとする。 */
+  private receiverOf(value: ts.Node): Unit | undefined {
+    let n = value;
+    while (
+      ts.isParenthesizedExpression(n.parent) ||
+      ts.isObjectLiteralElementLike(n.parent) ||
+      ts.isObjectLiteralExpression(n.parent) ||
+      ts.isJsxExpression(n.parent)
+    ) {
+      n = n.parent;
+    }
+    const p = n.parent;
+    if (ts.isCallExpression(p) || ts.isNewExpression(p)) return n === p.expression ? undefined : this.resolveReference(p.expression);
+    if (ts.isJsxAttribute(p) || ts.isJsxSpreadAttribute(p)) {
+      const tag = (p.parent.parent as ts.JsxOpeningLikeElement).tagName;
+      return ts.isJsxNamespacedName(tag) ? undefined : this.resolveReference(tag as ts.Expression);
+    }
+    return undefined;
   }
 
   /**
@@ -370,7 +418,13 @@ export class Resolver {
     }
     if (targets.length === 0) return undefined;
 
-    const candidates = new Set<ts.Node>();
+    // 候補の実装と、その値が書かれた場所（継承で集めた候補は、渡した側がないので undefined）。
+    const candidates = new Map<ts.Node, Set<FlowValue | undefined>>();
+    const addCandidate = (c: ts.Node, origin: FlowValue | undefined): void => {
+      let origins = candidates.get(c);
+      if (!origins) candidates.set(c, (origins = new Set()));
+      origins.add(origin);
+    };
     let limit = false;
     let inheritanceOnly = true;
     for (const { decl, kind } of targets) {
@@ -380,23 +434,38 @@ export class Resolver {
         // 除外したファイルの変数・プロパティで流れ込みのないものは外部の印（R-11）。
         if (kind !== "INTERFACE_MEMBER" && flow.excludedWithoutFlows(decl, keys)) external = true;
         const r = flow.traceSlots(keys);
-        for (const c of r.candidates) candidates.add(c);
+        for (const [c, origins] of r.candidates) for (const v of origins) addCandidate(c, v);
         external ||= r.external;
         unknown ||= r.unknown;
         limit ||= r.limit;
       }
       if (kind === "INTERFACE_MEMBER" || kind === "ABSTRACT_METHOD" || kind === "OVERRIDDEN_METHOD") {
-        for (const impl of flow.implementationsOf(decl)) candidates.add(impl);
+        for (const impl of flow.implementationsOf(decl)) addCandidate(impl, undefined);
       }
       if (kind === "TYPE_MEMBER" || kind === "VALUE_HOLDER") inheritanceOnly = false;
     }
 
     const units = new Set<Unit>(baseline);
     let externalCandidates = 0;
-    for (const c of candidates) {
+    // 単位ごとの、値の渡され方。1 つでも渡した側のない道があれば undefined（条件のない辺）。
+    const passings = new Map<Unit, Map<string, Passing> | undefined>([...baseline].map((u) => [u, undefined]));
+    for (const [c, origins] of candidates) {
       const u = this.unitOfCandidate(c, mode);
-      if (u) units.add(u);
-      else externalCandidates += 1;
+      if (!u) {
+        externalCandidates += 1;
+        continue;
+      }
+      units.add(u);
+      if (!passings.has(u)) passings.set(u, new Map());
+      for (const v of origins) {
+        const p = v && this.passingOf(v);
+        if (p) passings.get(u)?.set(`${p.by}\n${p.to ?? ""}`, p);
+        else passings.set(u, undefined);
+      }
+    }
+    const passedBy = new Map<Unit, readonly Passing[]>();
+    for (const [u, byKey] of passings) {
+      if (byKey) passedBy.set(u, [...byKey].sort(([a], [b]) => compareStrings(a, b)).map(([, p]) => p));
     }
     const sorted = (s: Iterable<Unit>): Unit[] => [...s].sort((a, b) => compareStrings(a.signature, b.signature));
     // 上限：広げた候補への辺は作らず、今までの辺だけを残す（BR1.6）。
@@ -408,7 +477,7 @@ export class Resolver {
     // ＋1 はその置き換えで、未解決と外部の和は変わらない。辺の作り方は変えない。
     const partial = unknown ? "PARTIAL_FLOW" : undefined;
     const replaced = external && !unknown ? 1 : 0;
-    if (units.size > 0) return { kind: "EXPANDED", units: sorted(units), external: externalCandidates + replaced, reason: partial };
+    if (units.size > 0) return { kind: "EXPANDED", units: sorted(units), external: externalCandidates + replaced, reason: partial, passedBy };
     // 候補はあるが、すべてが除外したファイルか単位の外：外部の呼び出し 1 件（base）。
     if (candidates.size > 0) return { kind: "EXPANDED", units: [], external: 1 + replaced, reason: partial };
     // 候補が 0 で出どころがすべて外部：外部の呼び出し 1 件（前の版の NO_VALUE_FLOW の置き換え）。
@@ -505,7 +574,7 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
       const line = lineOfPosition(lines, pos);
       // 呼び出し箇所と未解決で、同じ位置・同じ数え方の列を使う（BR2.1）。
       const column = pos - lines.starts[line - 1]! + 1;
-      const edge = (unit: Unit): void => {
+      const edge = (unit: Unit, passedBy?: readonly Passing[]): void => {
         callSites.push({
           callerSignature: caller.signature,
           calleeSignature: unit.signature,
@@ -513,6 +582,7 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
           line,
           column,
           kind,
+          ...(passedBy && { passedBy }),
         });
       };
       const unresolvedCall = (reason: UnresolvedReason): void => {
@@ -522,7 +592,7 @@ export function buildCallGraph(ctx: AnalysisContext, excludedNodeKeys: ReadonlyS
         edge(r.unit);
       } else if (r.kind === "EXPANDED") {
         // 候補ごとに同じ位置の辺を作り（FR1.5）、単位にならない候補を外部に数え、理由があれば未解決も記録する（BR1.5）。
-        for (const u of r.units) edge(u);
+        for (const u of r.units) edge(u, r.passedBy?.get(u));
         externalCallCount += r.external;
         if (r.reason !== undefined) unresolvedCall(r.reason);
       } else if (r.kind === "EXTERNAL") {

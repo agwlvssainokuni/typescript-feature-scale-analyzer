@@ -19,6 +19,7 @@ import { computeReach } from "../src/reach/reach.ts";
 import type { RouteEntry } from "../src/graph/routes.ts";
 import type { CallSite } from "../src/graph/callGraph.ts";
 import type { Unit } from "../src/measure/units.ts";
+import type { FeatureSpec } from "../src/input/entrypoints.ts";
 
 function unit(signature: string): Unit {
   return {
@@ -126,4 +127,70 @@ test("units のシグネチャに完全に一致する単位が起点になり�
     { featureId: "V", path: "src/missing.tsx#Gone", reason: "UNIT_NOT_FOUND" },
   ]);
   assert.equal(result.reachedCountByFeature.get("V"), 0);
+});
+
+/** 流れてきた関数の値への辺（passedBy は、「値を書いた単位」か「値を書いた単位>直接受け取った単位」）。 */
+function passed(caller: string, callee: string, passedBy: string[]): CallSite {
+  return { ...call(caller, callee), passedBy: passedBy.map((p) => p.split(">")).map(([by, to]) => (to ? { by: by!, to } : { by: by! })) };
+}
+
+function unitFeature(featureId: string, ...signatures: string[]): FeatureSpec {
+  return { featureId, description: undefined, routes: [], units: signatures.map((signature, i) => ({ signature, line: i + 1 })) };
+}
+
+function reachedBy(features: FeatureSpec[], callSites: CallSite[]): Record<string, string[]> {
+  const units = new Set(callSites.flatMap((c) => [c.callerSignature, c.calleeSignature]));
+  const { reaches } = computeReach(features, [], callSites, units);
+  return Object.fromEntries(features.map((f) => [f.featureId, reaches.filter((r) => r.featureId === f.featureId).map((r) => r.signature)]));
+}
+
+test("流れてきた関数への辺は、その値を渡した単位に到達した機能だけがたどる", () => {
+  const sites = [
+    call("p#A", "c#Dialog"),
+    call("p#B", "c#Dialog"),
+    passed("c#Dialog", "p#A", ["p#A>c#Dialog"]),
+    passed("c#Dialog", "p#B", ["p#B>c#Dialog"]),
+    passed("c#Dialog", "l#renderA", ["p#A"]),
+    passed("c#Dialog", "l#renderBoth", ["p#A", "p#B"]),
+  ];
+  assert.deepEqual(reachedBy([unitFeature("A", "p#A"), unitFeature("B", "p#B")], sites), {
+    A: ["c#Dialog", "l#renderA", "l#renderBoth", "p#A"],
+    B: ["c#Dialog", "l#renderBoth", "p#B"],
+  });
+});
+
+test("渡した単位に、辺の呼び出し元より後で到達しても、辺をたどる。距離は両方に到達した後の段になる", () => {
+  const sites = [call("p#A", "c#Dialog"), call("p#A", "l#x"), call("l#x", "l#passer"), passed("c#Dialog", "l#target", ["l#passer"])];
+  const { reaches } = computeReach([unitFeature("A", "p#A")], [], sites, new Set(["p#A"]));
+  assert.deepEqual(
+    reaches.map((r) => [r.signature, r.distance]),
+    [["c#Dialog", 1], ["l#passer", 2], ["l#target", 3], ["l#x", 1], ["p#A", 0]],
+  );
+});
+
+test("渡した単位にどの機能も到達しなければ（画面の枠など）、辺を今までどおりたどり、その先へも進む", () => {
+  const sites = [
+    call("p#A", "l#useWorkspace"),
+    passed("p#A", "app#Shell", ["app#Shell"]),
+    call("app#Shell", "l#read"),
+    call("p#B", "l#useWorkspace"),
+  ];
+  assert.deepEqual(reachedBy([unitFeature("A", "p#A"), unitFeature("B", "p#B")], sites), {
+    A: ["app#Shell", "l#read", "l#useWorkspace", "p#A"],
+    B: ["l#useWorkspace", "p#B"],
+  });
+});
+
+test("どの機能も到達しない単位が渡した関数は、受け取った単位に機能が到達していればたどらず、到達していなければたどる", () => {
+  const sites = [
+    // 使われていない関数が、機能の使う共通の関数 mapAll へ直接渡している
+    call("p#A", "l#mapAll"),
+    call("l#unused", "l#mapAll"),
+    passed("l#mapAll", "l#toRow", ["l#unused>l#mapAll"]),
+    // 起動のときに、機能の使わない登録の関数へ渡している
+    call("p#A", "l#send"),
+    call("app#install", "l#setLanguage"),
+    passed("l#send", "app#currentLanguage", ["app#install>l#setLanguage"]),
+  ];
+  assert.deepEqual(reachedBy([unitFeature("A", "p#A")], sites), { A: ["app#currentLanguage", "l#mapAll", "l#send", "p#A"] });
 });

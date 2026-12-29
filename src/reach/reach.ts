@@ -17,7 +17,7 @@ import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
 import { compareStrings } from "../scan/project.ts";
 import type { FeatureSpec } from "../input/entrypoints.ts";
-import type { CallSite } from "../graph/callGraph.ts";
+import type { CallSite, Passing } from "../graph/callGraph.ts";
 import { normalizeRoutePath } from "../graph/routes.ts";
 import type { RouteEntry } from "../graph/routes.ts";
 
@@ -116,6 +116,10 @@ export interface ReachResult {
 /**
  * 機能ごとに起点を決め、呼び出し箇所を幅優先でたどる（FR5.2〜FR5.5）。
  * 距離が同じものはシグネチャの辞書順に処理し、1 つの単位は 1 回だけ到達として数える。
+ * 流れてきた関数の値への辺（passedBy のある辺）は、その値を渡した単位に到達した機能だけがたどる。共通部品が
+ * 渡された関数を呼ぶとき、その部品を使うほかの画面へ到達が広がらないようにするため。ただし、機能の外で渡された
+ * とき（画面の枠がコンテキストで配る関数、起動のときに登録する関数など。渡した単位にも、直接受け取った単位にも、
+ * どの機能も到達しない）は、機能の側から渡した側をたどれないので、条件なしでたどる。
  * 機能の units は、unitSignatures（計測したすべての単位のシグネチャ）に完全に一致するものだけを起点にし、
  * 一致しないものは UNIT_NOT_FOUND の警告にして続ける。
  * 起点（units のシグネチャのファイル、ルートの element の宣言のファイル）が excludedFiles（--exclude で外したファイル）に
@@ -131,17 +135,13 @@ export function computeReach(
   // CLI は ① の出力の前に確かめるが、部品として呼ばれたときのためにここでも確かめる。
   checkExcludedEntryPoints(features, routes, excludedFiles);
 
-  const edges = new Map<string, Set<string>>();
-  for (const c of callSites) {
-    let s = edges.get(c.callerSignature);
-    if (!s) edges.set(c.callerSignature, (s = new Set()));
-    s.add(c.calleeSignature);
-  }
+  const edges = groupEdges(callSites);
 
   const reaches: ReachRecord[] = [];
   const warnings: EntryPointWarning[] = [];
   const featuresByUnit = new Map<string, Set<string>>();
   const reachedCountByFeature = new Map<string, number>();
+  const entriesByFeature = new Map<FeatureSpec, Set<string>>();
   const sortedFeatures = [...features].sort((a, b) => compareStrings(a.featureId, b.featureId));
 
   for (const feature of sortedFeatures) {
@@ -166,26 +166,19 @@ export function computeReach(
       if (unitSignatures.has(u.signature)) entries.add(u.signature);
       else warnings.push({ featureId: feature.featureId, path: u.signature, reason: "UNIT_NOT_FOUND" });
     }
+    entriesByFeature.set(feature, entries);
+  }
 
-    const visited = new Map<string, ReachRecord>();
-    let frontier = [...entries].sort(compareStrings);
-    for (const sig of frontier) visited.set(sig, { featureId: feature.featureId, signature: sig, reachKind: "ENTRY_POINT", distance: 0 });
-    let distance = 0;
-    while (frontier.length > 0) {
-      distance += 1;
-      const next: string[] = [];
-      for (const sig of frontier) {
-        const callees = [...(edges.get(sig) ?? [])].sort(compareStrings);
-        for (const callee of callees) {
-          if (visited.has(callee)) continue;
-          visited.set(callee, { featureId: feature.featureId, signature: callee, reachKind: "DIRECT", distance });
-          next.push(callee);
-        }
-      }
-      frontier = next.sort(compareStrings);
-    }
+  // まず、渡した側に到達したときだけ辺をたどり、どの機能からも届かない単位を知る。その単位どうしで渡した辺は、次に条件なしでたどる。
+  // 受け取った単位に機能が到達していれば、それは機能の側からの呼び出しなので、届かない単位が渡した関数は来ない。
+  const reachable = new Set<string>();
+  for (const entries of entriesByFeature.values()) for (const sig of walk(entries, edges, () => false).keys()) reachable.add(sig);
 
-    const records = [...visited.values()].sort((a, b) => compareStrings(a.signature, b.signature));
+  for (const feature of sortedFeatures) {
+    const distances = walk(entriesByFeature.get(feature)!, edges, (p) => !reachable.has(p.by) && (p.to === undefined || !reachable.has(p.to)));
+    const records = [...distances]
+      .map(([signature, distance]): ReachRecord => ({ featureId: feature.featureId, signature, reachKind: distance === 0 ? "ENTRY_POINT" : "DIRECT", distance }))
+      .sort((a, b) => compareStrings(a.signature, b.signature));
     reaches.push(...records);
     reachedCountByFeature.set(feature.featureId, records.length);
     for (const r of records) {
@@ -195,4 +188,46 @@ export function computeReach(
     }
   }
   return { reaches, warnings, featuresByUnit, reachedCountByFeature };
+}
+
+/** 1 つの単位から出る辺。passedBy が undefined なら条件のない辺。 */
+interface Edge {
+  callee: string;
+  passedBy: readonly Passing[] | undefined;
+}
+
+/** 呼び出し元ごとに辺をまとめる。同じ呼び出し先への条件のない辺は 1 つにする。 */
+function groupEdges(callSites: readonly CallSite[]): Map<string, Edge[]> {
+  const byCaller = new Map<string, Map<string, Edge>>();
+  for (const c of callSites) {
+    let edges = byCaller.get(c.callerSignature);
+    if (!edges) byCaller.set(c.callerSignature, (edges = new Map()));
+    edges.set(JSON.stringify([c.calleeSignature, c.passedBy]), { callee: c.calleeSignature, passedBy: c.passedBy });
+  }
+  return new Map([...byCaller].map(([caller, edges]) => [caller, [...edges.values()]]));
+}
+
+/**
+ * 起点から幅優先でたどり、到達した単位と距離を返す。条件のある辺は、渡した単位のどれかに到達するか、
+ * 渡され方が passedOutside に当たれば使える。まだ使えない辺は残しておき、渡した単位に到達した段で使う。
+ */
+function walk(entries: ReadonlySet<string>, edges: ReadonlyMap<string, readonly Edge[]>, passedOutside: (p: Passing) => boolean): Map<string, number> {
+  const visited = new Map<string, number>();
+  for (const sig of entries) visited.set(sig, 0);
+  let frontier = [...entries];
+  let waiting: Edge[] = [];
+  for (let distance = 1; frontier.length > 0; distance++) {
+    // 同じ段で到達した単位どうしは順によらず扱うので、この段の辺をすべて集めてから、使えるかどうかを決める。
+    const candidates = [...waiting, ...frontier.flatMap((sig) => edges.get(sig) ?? [])];
+    const usable = (e: Edge): boolean => e.passedBy === undefined || e.passedBy.some((p) => visited.has(p.by) || passedOutside(p));
+    const ready = candidates.filter(usable);
+    waiting = candidates.filter((e) => !visited.has(e.callee) && !usable(e));
+    frontier = [];
+    for (const { callee } of ready) {
+      if (visited.has(callee)) continue;
+      visited.set(callee, distance);
+      frontier.push(callee);
+    }
+  }
+  return visited;
 }

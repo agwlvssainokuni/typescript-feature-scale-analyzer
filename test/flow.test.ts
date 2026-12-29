@@ -26,11 +26,12 @@ import { Resolver, buildCallGraph, createAnalysisContext } from "../src/graph/ca
 import type { AnalysisContext, CallGraph } from "../src/graph/callGraph.ts";
 import { FLOW_MAX_CANDIDATES, FLOW_MAX_RETURN, FLOW_MAX_VIA, FlowIndex } from "../src/graph/flowIndex.ts";
 import { readRoutes } from "../src/graph/routes.ts";
+import { computeReach } from "../src/reach/reach.ts";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "flow-app");
 
-function contextOf(excludes: string[] = []): AnalysisContext {
-  const scanned = scanProject(FIXTURE, parseExcludePatterns(excludes));
+function contextOf(excludes: string[] = [], root: string = FIXTURE): AnalysisContext {
+  const scanned = scanProject(root, parseExcludePatterns(excludes));
   const measurements = scanned.files.map((f) => measureFile(f.relativePath, readSource(f.absolutePath)));
   return createAnalysisContext(scanned, measurements);
 }
@@ -303,4 +304,32 @@ test("数え直しの前後で、辺の集合と、未解決と外部の和が�
   }
   // 数え直しが効いていること（前の版の除外なしは未解決 16・外部 7）
   assert.deepEqual([graph.unresolved.length, graph.externalCallCount], [9, 14]);
+});
+
+test("共通部品が呼ぶ関数は、それを渡した画面の機能だけに入る（ほかの画面と混ざらない）", () => {
+  const ctx = contextOf([], path.join(import.meta.dirname, "fixtures", "callback-app"));
+  const g = buildCallGraph(ctx, readRoutes(ctx).excludedNodeKeys);
+  // 辺そのものは今までどおり、渡しうるすべての画面へ張る
+  assert.deepEqual(calleesAt(g, "src/components/ConfirmDialog.tsx#ConfirmDialog", 5), ["src/app/Shell.tsx#Startup", "src/pages/GroupsPage.tsx#GroupsPage", "src/pages/UsersPage.tsx#UsersPage"]);
+  assert.deepEqual(calleesAt(g, "src/components/ConfirmDialog.tsx#ConfirmDialog", 6), ["src/lib/api.ts#renderGroup", "src/lib/api.ts#renderNotice", "src/lib/api.ts#renderUser"]);
+
+  const units = new Set(ctx.sourceFiles.flatMap((s) => s.measurement.units.map((u) => u.signature)));
+  const feature = (featureId: string, signature: string) => ({ featureId, description: undefined, routes: [], units: [{ signature, line: 1 }] });
+  const { reaches } = computeReach([feature("groups", "src/pages/GroupsPage.tsx#GroupsPage"), feature("users", "src/pages/UsersPage.tsx#UsersPage")], [], g.callSites, units);
+  const of = (id: string): string[] => reaches.filter((r) => r.featureId === id).map((r) => r.signature.replace(/^src\/(.*)\.tsx?#/, "$1#"));
+  assert.deepEqual(of("groups"), ["components/ConfirmDialog#ConfirmDialog", "lib/api#deleteGroup", "lib/api#renderGroup", "pages/GroupsPage#GroupsPage"]);
+  // 枠（Shell）がコンテキストで配る関数・起動のときに登録した関数（screenLanguage）・モジュールの直下で作った関数（matcher の戻り値）には、
+  // 使う画面から届く。機能の外で共通部品へ渡した関数（renderNotice・Startup）には、どちらの画面からも届かない
+  assert.deepEqual(of("users"), [
+    "app/Shell#Shell",
+    "app/workspace#useWorkspace",
+    "components/ConfirmDialog#ConfirmDialog",
+    "lib/api#deleteUser",
+    "lib/api#readWorkspace",
+    "lib/api#renderUser",
+    "lib/api#screenLanguage",
+    "lib/language#send",
+    "lib/matcher#matcher",
+    "pages/UsersPage#UsersPage",
+  ]);
 });

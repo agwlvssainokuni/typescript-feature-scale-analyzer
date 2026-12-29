@@ -63,8 +63,11 @@ export const KNOWN_WRAPPERS: ReadonlySet<string> = new Set(["useCallback", "memo
 
 /** 値の流れのたどりの結果。 */
 export interface FlowResult {
-  /** 候補の実装（関数の式・アロー関数・本体のある関数やメソッドの宣言・クラス）。 */
-  candidates: Set<ts.Node>;
+  /**
+   * 候補の実装（関数の式・アロー関数・本体のある関数やメソッドの宣言・クラス）と、その値が書かれた場所。
+   * 場所は、受け口へ流れ込む値の式のうち、たどりの最後のもの（関数を最初に渡した側）。
+   */
+  candidates: Map<ts.Node, Set<FlowValue>>;
   /**
    * 外部の出どころがあったか（BR1.1・BR1.2・BR1.5）。ソースの外で宣言された関数の呼び出しの結果、
    * ソースの外で宣言された値とそのプロパティ、除外したファイルの値。外部の出どころはそこで止まり、先へはたどらない。
@@ -287,10 +290,10 @@ export class FlowIndex {
    * 上限に当たらなかった受け口の結果は使い回す（BR1.9）。
    */
   traceSlots(keys: readonly string[]): FlowResult {
-    const out: FlowResult = { candidates: new Set(), external: false, unknown: false, limit: false };
+    const out: FlowResult = { candidates: new Map(), external: false, unknown: false, limit: false };
     for (const k of keys) {
       const r = this.traceOne(k);
-      for (const c of r.candidates) out.candidates.add(c);
+      for (const [c, origins] of r.candidates) for (const v of origins) addCandidate(out, c, v);
       out.external ||= r.external;
       out.unknown ||= r.unknown;
       out.limit ||= r.limit;
@@ -302,7 +305,7 @@ export class FlowIndex {
     const cached = this.traceCache.get(start);
     if (cached) return cached;
     // 使い回す中身には external も含める（BR1.5）。
-    const result: FlowResult = { candidates: new Set(), external: false, unknown: false, limit: false };
+    const result: FlowResult = { candidates: new Map(), external: false, unknown: false, limit: false };
     // 受け口ごとに、見た段数の組（経由・戻り値）の一覧。どの組にも負ける組では見直さない。
     const seen = new Map<string, [number, number][]>();
     const queue: [string, number, number][] = [];
@@ -343,42 +346,42 @@ export class FlowIndex {
       const t = checker.getTypeAtLocation(v.node);
       const decls = (t.flags & ts.TypeFlags.Any) !== 0 ? [] : this.memberDeclarations(t, v.memberName);
       if (decls.length === 0) res.unknown = true;
-      else this.evaluateDeclarations(decls, via, ret, res, enqueue);
+      else this.evaluateDeclarations(decls, v, via, ret, res, enqueue);
       return;
     }
     const n = v.node;
     if (ts.isShorthandPropertyAssignment(n)) {
-      this.evaluateSymbol(checker.getShorthandAssignmentValueSymbol(n), via, ret, res, enqueue);
+      this.evaluateSymbol(checker.getShorthandAssignmentValueSymbol(n), v, via, ret, res, enqueue);
     } else if (ts.isMethodDeclaration(n)) {
-      if (n.body) res.candidates.add(n);
+      if (n.body) addCandidate(res, n, v);
       else res.unknown = true;
     } else if (ts.isSpreadElement(n)) {
       res.unknown = true;
     } else if (ts.isExpression(n)) {
-      this.evaluateExpression(n, via, ret, res, enqueue);
+      this.evaluateExpression(n, v, via, ret, res, enqueue);
     } else {
       res.unknown = true;
     }
   }
 
-  private evaluateExpression(e0: ts.Expression, via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
+  private evaluateExpression(e0: ts.Expression, origin: FlowValue, via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
     const checker = this.ctx.checker;
     const e = stripExpression(e0);
     if (ts.isArrowFunction(e) || ts.isFunctionExpression(e) || ts.isClassExpression(e)) {
-      res.candidates.add(e);
+      addCandidate(res, e, origin);
     } else if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
       // 型が any の値は出どころ不明。
       if ((checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0) {
         res.unknown = true;
         return;
       }
-      this.evaluateSymbol(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e), via, ret, res, enqueue);
+      this.evaluateSymbol(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e), origin, via, ret, res, enqueue);
     } else if (ts.isCallExpression(e)) {
       const callee = stripExpression(e.expression);
       if (isKnownWrapperCallee(callee)) {
         // 値をそのまま返す既知の包み：最初の引数の値をそのまま見る（段数は足さない）。
         const first = e.arguments[0];
-        if (first && !ts.isSpreadElement(first)) this.evaluateExpression(first, via, ret, res, enqueue);
+        if (first && !ts.isSpreadElement(first)) this.evaluateExpression(first, origin, via, ret, res, enqueue);
         else res.unknown = true;
         return;
       }
@@ -391,23 +394,23 @@ export class FlowIndex {
       } else if (ret + 1 > FLOW_MAX_RETURN) res.limit = true;
       else enqueue(key, via, ret + 1);
     } else if (ts.isConditionalExpression(e)) {
-      this.evaluateExpression(e.whenTrue, via, ret, res, enqueue);
-      this.evaluateExpression(e.whenFalse, via, ret, res, enqueue);
+      this.evaluateExpression(e.whenTrue, origin, via, ret, res, enqueue);
+      this.evaluateExpression(e.whenFalse, origin, via, ret, res, enqueue);
     } else if (
       ts.isBinaryExpression(e) &&
       (e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
         e.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
         e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
     ) {
-      this.evaluateExpression(e.left, via, ret, res, enqueue);
-      this.evaluateExpression(e.right, via, ret, res, enqueue);
+      this.evaluateExpression(e.left, origin, via, ret, res, enqueue);
+      this.evaluateExpression(e.right, origin, via, ret, res, enqueue);
     } else {
       // リテラル・そのほかの式は出どころ不明（外部の値は識別子・プロパティのアクセスとして上で分ける）。
       res.unknown = true;
     }
   }
 
-  private evaluateSymbol(symbol: ts.Symbol | undefined, via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
+  private evaluateSymbol(symbol: ts.Symbol | undefined, origin: FlowValue, via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
     let s = symbol;
     if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = this.ctx.checker.getAliasedSymbol(s);
     const decls = ts.declarationsOf(s);
@@ -415,7 +418,7 @@ export class FlowIndex {
       res.unknown = true;
       return;
     }
-    this.evaluateDeclarations(decls, via, ret, res, enqueue);
+    this.evaluateDeclarations(decls, origin, via, ret, res, enqueue);
   }
 
   /**
@@ -424,7 +427,7 @@ export class FlowIndex {
    * ソースの外の宣言と、除外したファイルの本体のない宣言は、今までの「不明」に代えて外部の印を付ける。
    * 除外したファイルの変数・プロパティは、流れ込みがあれば今までどおりたどり、ないときだけ外部の印を付ける（R-11）。
    */
-  private evaluateDeclarations(decls: readonly ts.Node[], via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
+  private evaluateDeclarations(decls: readonly ts.Node[], origin: FlowValue, via: number, ret: number, res: FlowResult, enqueue: Enqueue): void {
     const hasBody = decls.some((d) => isFunctionLikeWithBody(d));
     for (const d of decls) {
       const inProject = this.projectRelativePath(d.getSourceFile()) !== undefined && !d.getSourceFile().isDeclarationFile;
@@ -434,13 +437,13 @@ export class FlowIndex {
         else res.external = true;
       };
       if (isFunctionLikeWithBody(d)) {
-        if (inProject) res.candidates.add(d);
+        if (inProject) addCandidate(res, d, origin);
         else res.external = true;
       } else if (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) {
         // 本体のないオーバーロードのシグネチャは、同じ記号の実装に任せる。ソースの abstract などは出どころ不明。
         if (!hasBody) notTraceable();
       } else if (ts.isClassDeclaration(d)) {
-        if (inProject) res.candidates.add(d);
+        if (inProject) addCandidate(res, d, origin);
         else res.external = true;
       } else if (isSlotDeclaration(d)) {
         const { keys, external } = this.slotKeysOf(d);
@@ -708,6 +711,12 @@ export class FlowIndex {
 }
 
 type Enqueue = (key: string, via: number, ret: number) => void;
+
+function addCandidate(res: FlowResult, candidate: ts.Node, origin: FlowValue): void {
+  let origins = res.candidates.get(candidate);
+  if (!origins) res.candidates.set(candidate, (origins = new Set()));
+  origins.add(origin);
+}
 
 function hasStatic(n: ts.Node): boolean {
   return ts.canHaveModifiers(n) && (n.getModifiers() ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
