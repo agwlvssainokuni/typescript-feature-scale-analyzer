@@ -1,3 +1,4 @@
 node_modules/
 fsa-out/
 .fsa-baseline/
+.idea/
