@@ -36,7 +36,7 @@ function unit(signature: string): Unit {
 }
 
 function route(path: string, elementSig: string | undefined): RouteEntry {
-  return { path, relativePath: "src/router.tsx", line: 1, elementTag: elementSig, elementUnit: elementSig ? unit(elementSig) : undefined };
+  return { path, relativePath: "src/router.tsx", line: 1, elementTag: elementSig, elementUnits: elementSig ? [unit(elementSig)] : [], elementNonUnitTags: [] };
 }
 
 function call(caller: string, callee: string): CallSite {

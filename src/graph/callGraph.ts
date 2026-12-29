@@ -593,6 +593,16 @@ export class Resolver {
     }
   }
 
+  /** タグの宣言が、計測の対象のファイルにあるか（単位に当たるかは問わない）。 */
+  isDeclaredInTarget(tag: ts.JsxTagNameExpression): boolean {
+    try {
+      if (ts.isJsxNamespacedName(tag)) return false;
+      return ts.declarationsOf(this.symbolAt(ts.isPropertyAccessExpression(tag) ? tag.name : tag)).some((d) => this.isTargetSourceFile(d.getSourceFile()));
+    } catch {
+      return false;
+    }
+  }
+
   /** オブジェクトのリテラルのプロパティの記号なら、その値の識別子・プロパティのアクセスが指す記号。それ以外はそのまま返す。 */
   private throughObjectLiteral(symbol: ts.Symbol | undefined): ts.Symbol | undefined {
     let s = symbol;

@@ -24,7 +24,7 @@ import { measureFile } from "../src/measure/units.ts";
 import { buildCallGraph, createAnalysisContext } from "../src/graph/callGraph.ts";
 import { closeCompilerApi, openProgram } from "../src/compiler/compiler.ts";
 import { joinRoutePath, normalizeRoutePath, readRoutes } from "../src/graph/routes.ts";
-import { computeReach } from "../src/reach/reach.ts";
+import { computeReach, describeWarning } from "../src/reach/reach.ts";
 
 const TSCONFIG = JSON.stringify({
   compilerOptions: { jsx: "preserve", strict: true, target: "es2022", module: "esnext", moduleResolution: "bundler" },
@@ -160,7 +160,7 @@ test("2 つの書き方のルートからパスと element の単位を読み、
     ].join("\n"),
   });
   assert.deepEqual(
-    routes.routes.map((r) => [r.path, r.relativePath, r.elementUnit?.signature]),
+    routes.routes.map((r) => [r.path, r.relativePath, r.elementUnits[0]?.signature]),
     [
       ["/", "src/App.tsx", "src/App.tsx#Shell"],
       ["/", "src/App.tsx", "src/Page.tsx#Page"],
@@ -214,7 +214,7 @@ test("根の index ルートと、根の path のないレイアウトの直下�
     ].join("\n"),
   });
   assert.deepEqual(
-    routes.routes.map((r) => [r.path, r.relativePath, r.elementUnit?.signature]),
+    routes.routes.map((r) => [r.path, r.relativePath, r.elementUnits[0]?.signature]),
     [
       ["/", "src/App.tsx", "src/pages.tsx#Top"],
       ["/", "src/App.tsx", "src/pages.tsx#Shell"],
@@ -371,7 +371,7 @@ test("変数で渡したルートの定義を読む：取り込んだ配列・ch
   });
   // 相対パスと行は、ルータを作るところではなく、そのルートを書いたところ
   assert.deepEqual(
-    routes.routes.map((r) => [r.path, r.relativePath, r.line, r.elementUnit?.signature]),
+    routes.routes.map((r) => [r.path, r.relativePath, r.line, r.elementUnits[0]?.signature]),
     [
       ["/", "src/routes.tsx", 8, "src/pages.tsx#Home"],
       ["/admin", "src/routes.tsx", 8, undefined],
@@ -416,7 +416,89 @@ test("<Route> の path に書いた定数も読み、変数に入れた element 
       "}",
     ].join("\n"),
   });
-  assert.deepEqual(routes.routes.map((r) => [r.path, r.elementUnit?.signature]), [["/b", "src/pages.tsx#B"], ["/list", "src/pages.tsx#A"]]);
+  assert.deepEqual(routes.routes.map((r) => [r.path, r.elementUnits[0]?.signature]), [["/b", "src/pages.tsx#B"], ["/list", "src/pages.tsx#A"]]);
   // 画面を起点でなく App の呼び出しに数えると、App に届いた機能へ画面が混ざる
   assert.deepEqual(graph.callSites.filter((c) => c.kind === "JSX").map((c) => c.calleeSignature), []);
+});
+
+const WRAPPED_PAGES = {
+  "src/guards.tsx": [
+    'import type { ReactNode } from "react";',
+    "export function ProtectedRoute(props: { children?: ReactNode; component?: unknown; fallback?: ReactNode }) { return <>{props.children}</>; }",
+    "export function withAuth(page: unknown): any { return page; }",
+  ].join("\n"),
+  "src/pages.tsx": [
+    'import { lazy } from "react";',
+    ...["Orders", "Users", "Groups", "Audit", "Help", "Login", "Home"].map((n) => `export function ${n}() { return null; }`),
+    'export const Lazy = lazy(() => import("./guards"));',
+  ].join("\n"),
+};
+
+test("ProtectedRoute などで包んだ画面も起点にする：入れ子・外部の部品・条件・変数・属性・関数で包む書き方", () => {
+  const { routes, graph } = analyze({
+    ...WRAPPED_PAGES,
+    "src/App.tsx": [
+      'import { Suspense } from "react";',
+      'import { Routes, Route } from "react-router";',
+      'import { ProtectedRoute, withAuth } from "./guards";',
+      'import { Audit, Groups, Help, Home, Login, Orders, Users } from "./pages";',
+      "export function App({ admin }: { admin: boolean }) {",
+      "  const help = <Help />;",
+      "  return (",
+      "    <Routes>",
+      '      <Route path="/orders" element={<ProtectedRoute><Orders /></ProtectedRoute>} />',
+      '      <Route path="/users" element={<Suspense fallback={null}><div><Users /></div></Suspense>} />',
+      '      <Route path="/groups" element={admin ? <Groups /> : <><Login /></>} />',
+      '      <Route path="/help" element={<ProtectedRoute>{help}</ProtectedRoute>} />',
+      '      <Route path="/audit" element={<ProtectedRoute component={Audit} />} />',
+      '      <Route path="/home" element={withAuth(Home)} />',
+      "    </Routes>",
+      "  );",
+      "}",
+    ].join("\n"),
+  });
+  assert.deepEqual(
+    Object.fromEntries(routes.routes.map((r) => [r.path, r.elementUnits.map((u) => u.name)])),
+    {
+      "/audit": ["ProtectedRoute", "Audit"],
+      "/groups": ["Groups", "Login"],
+      "/help": ["ProtectedRoute", "Help"],
+      "/home": ["withAuth", "Home"],
+      "/orders": ["ProtectedRoute", "Orders"],
+      "/users": ["Users"],
+    },
+  );
+  assert.deepEqual(routes.routes.flatMap((r) => r.elementNonUnitTags), []);
+  // 画面を App の呼び出しにも数えると、App に届いた機能へすべての画面が混ざる
+  assert.deepEqual(graph.callSites.filter((c) => c.callerSignature === "src/App.tsx#App").map((c) => c.calleeSignature), []);
+  const reach = computeReach([{ featureId: "ORDERS", description: undefined, routes: [{ path: "/orders", line: 1 }] }], routes.routes, graph.callSites);
+  assert.deepEqual(reach.warnings, []);
+  assert.deepEqual(reach.reaches.map((r) => [r.signature, r.reachKind]), [["src/guards.tsx#ProtectedRoute", "ENTRY_POINT"], ["src/pages.tsx#Orders", "ENTRY_POINT"]]);
+});
+
+test("包んだ中の部品が単位に当たらないときは、包む部品が当たっていても、部品の名前を付けて警告する", () => {
+  const { routes, graph } = analyze({
+    ...WRAPPED_PAGES,
+    "src/App.tsx": [
+      'import { Navigate, Routes, Route } from "react-router";',
+      'import { ProtectedRoute } from "./guards";',
+      'import { Lazy } from "./pages";',
+      "export function App() {",
+      "  return (",
+      "    <Routes>",
+      '      <Route path="/wrapped" element={<ProtectedRoute><Lazy /></ProtectedRoute>} />',
+      '      <Route path="/alone" element={<Lazy />} />',
+      '      <Route path="/moved" element={<ProtectedRoute><Navigate to="/" /></ProtectedRoute>} />',
+      "    </Routes>",
+      "  );",
+      "}",
+    ].join("\n"),
+  });
+  const feature = { featureId: "F", description: undefined, routes: ["/wrapped", "/alone", "/moved"].map((path) => ({ path, line: 1 })) };
+  const { warnings } = computeReach([feature], routes.routes, graph.callSites);
+  assert.deepEqual(warnings, [
+    { featureId: "F", path: "/wrapped", reason: "ELEMENT_PART_NOT_UNIT", tag: "Lazy" },
+    { featureId: "F", path: "/alone", reason: "ELEMENT_NOT_UNIT" },
+  ]);
+  assert.equal(describeWarning(warnings[0]!), "ルートの element の中の部品 Lazy が単位に当たりません");
 });

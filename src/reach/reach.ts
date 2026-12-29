@@ -30,7 +30,7 @@ export interface ReachRecord {
   distance: number;
 }
 
-export type EntryPointWarningReason = "NO_ROUTE" | "ELEMENT_NOT_UNIT" | "UNIT_NOT_FOUND";
+export type EntryPointWarningReason = "NO_ROUTE" | "ELEMENT_NOT_UNIT" | "ELEMENT_PART_NOT_UNIT" | "UNIT_NOT_FOUND";
 
 /** 起点が見つからなかった機能とパス（FR5.3）。誤りにせず解析を続ける。 */
 export interface EntryPointWarning {
@@ -38,15 +38,19 @@ export interface EntryPointWarning {
   /** ルートのパス。reason が UNIT_NOT_FOUND のときは units に書いたシグネチャ。 */
   path: string;
   reason: EntryPointWarningReason;
+  /** reason が ELEMENT_PART_NOT_UNIT のときの、単位に当たらない部品のタグの文。 */
+  tag?: string;
 }
 
 /** 警告の理由の説明（標準エラーと report.md で同じ文を使う）。 */
-export function describeWarning(reason: EntryPointWarningReason): string {
-  switch (reason) {
+export function describeWarning(warning: EntryPointWarning): string {
+  switch (warning.reason) {
     case "NO_ROUTE":
       return "パスに一致するルートがありません";
     case "ELEMENT_NOT_UNIT":
       return "ルートの element が単位に当たりません";
+    case "ELEMENT_PART_NOT_UNIT":
+      return `ルートの element の中の部品 ${warning.tag ?? ""} が単位に当たりません`;
     case "UNIT_NOT_FOUND":
       return "シグネチャに一致する単位がありません";
   }
@@ -153,14 +157,16 @@ export function computeReach(
         warnings.push({ featureId: feature.featureId, path: r.path, reason: "NO_ROUTE" });
         continue;
       }
-      let found = false;
-      for (const m of matched) {
-        if (m.elementUnit) {
-          entries.add(m.elementUnit.signature);
-          found = true;
-        }
+      const units = matched.flatMap((m) => m.elementUnits);
+      for (const u of units) entries.add(u.signature);
+      if (units.length === 0) {
+        warnings.push({ featureId: feature.featureId, path: r.path, reason: "ELEMENT_NOT_UNIT" });
+        continue;
       }
-      if (!found) warnings.push({ featureId: feature.featureId, path: r.path, reason: "ELEMENT_NOT_UNIT" });
+      // 包む部品だけが当たって中の画面が落ちたことに気づけるように、当たらない部品を知らせる。
+      for (const tag of new Set(matched.flatMap((m) => m.elementNonUnitTags))) {
+        warnings.push({ featureId: feature.featureId, path: r.path, reason: "ELEMENT_PART_NOT_UNIT", tag });
+      }
     }
     for (const u of feature.units ?? []) {
       if (unitSignatures.has(u.signature)) entries.add(u.signature);

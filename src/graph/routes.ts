@@ -28,11 +28,13 @@ export interface RouteEntry {
   path: string;
   relativePath: string;
   line: number;
-  /** element の要素のタグの文（表示用）。 */
+  /** element のいちばん外側の要素のタグの文（表示用）。 */
   elementTag: string | undefined;
-  /** element のタグが指す単位。当たらなければ undefined。 */
-  elementUnit: Unit | undefined;
-  /** element のタグの宣言が --exclude で外したファイルにあれば、その相対パス（起点の誤りに使う。BR2.5）。 */
+  /** element の式が使う単位（書いた順）。画面を包む部品（ProtectedRoute など）と中の画面の両方を含む。当たらなければ空。 */
+  elementUnits: Unit[];
+  /** element の要素のうち、対象のファイルに宣言があるのに単位に当たらない部品のタグの文（lazy で読む画面など）。 */
+  elementNonUnitTags: string[];
+  /** element の要素のタグの宣言が --exclude で外したファイルにあれば、その相対パス（起点の誤りに使う。BR2.5）。 */
   elementExcludedFile?: string;
 }
 
@@ -68,6 +70,10 @@ function calleeName(e: ts.Expression): string | undefined {
 
 function jsxTagName(e: ts.JsxElement | ts.JsxSelfClosingElement): ts.JsxTagNameExpression {
   return ts.isJsxElement(e) ? e.openingElement.tagName : e.tagName;
+}
+
+function isJsx(node: ts.Node): boolean {
+  return ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node);
 }
 
 function tagText(tag: ts.JsxTagNameExpression): string | undefined {
@@ -131,27 +137,80 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     if (seen.has(key)) return;
     seen.add(key);
     let elementTag: string | undefined;
-    let elementUnit: Unit | undefined;
-    let elementExcludedFile: string | undefined;
     if (element && (ts.isJsxElement(element) || ts.isJsxSelfClosingElement(element))) {
       const tag = jsxTagName(element);
       elementTag = expressionText(tag, tag.getSourceFile());
-      if (!isIntrinsicTag(tag)) {
-        const r = resolver.resolveCallee(tag, "JSX");
-        if (r.kind === "UNIT") elementUnit = r.unit;
-        else elementExcludedFile = resolver.excludedFileOf(tag);
-      }
     }
-    const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnit };
-    if (elementExcludedFile !== undefined) entry.elementExcludedFile = elementExcludedFile;
+    const { units, nonUnitTags, excludedFile } = readElement(element);
+    const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnits: units, elementNonUnitTags: nonUnitTags };
+    if (excludedFile !== undefined) entry.elementExcludedFile = excludedFile;
     routes.push(entry);
   };
 
-  const excludeElement = (element: ts.Expression | undefined): ts.Expression | undefined => {
-    if (!element) return undefined;
+  const exclude = (node: ts.Node): void => {
+    excludedNodeKeys.add(nodeKey(fileOf.get(node.getSourceFile())!.relativePath, node));
+  };
+  const excludeElement = (element: ts.Expression): ts.Expression => {
     const e = valueOf(element);
-    excludedNodeKeys.add(nodeKey(fileOf.get(e.getSourceFile())!.relativePath, e));
+    exclude(e);
+    // 中に変数で置いた JSX（`<ProtectedRoute>{page}</ProtectedRoute>` の page）も、element の一部として数える。
+    walkElement(e, (node) => {
+      if (isJsx(node)) exclude(node);
+    });
     return e;
+  };
+
+  /**
+   * element の式が使う単位を集める。式全体をそのルートの画面を描くコードとみなし、呼び出しのグラフと同じ規則で読む
+   * （JSX の要素・呼び出し・new・引数と属性の値にある単位の参照）。包む部品だけでなく、中の画面も起点になる。
+   */
+  const readElement = (element: ts.Expression | undefined): { units: Unit[]; nonUnitTags: string[]; excludedFile: string | undefined } => {
+    const units = new Set<Unit>();
+    const nonUnitTags = new Set<string>();
+    let excludedFile: string | undefined;
+    const reference = (e: ts.Expression): void => {
+      const unit = resolver.resolveReference(e);
+      if (unit) units.add(unit);
+    };
+    if (element) {
+      walkElement(element, (node, inAttribute) => {
+        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+          const tag = node.tagName;
+          if (isIntrinsicTag(tag)) return;
+          const r = resolver.resolveCallee(tag, "JSX");
+          if (r.kind === "UNIT") units.add(r.unit);
+          else if (!inAttribute) {
+            // 属性に書いた部品（読み込み中の表示など）は画面そのものではないので、当たらなくても誤りや警告にしない。
+            excludedFile ??= resolver.excludedFileOf(tag);
+            if (resolver.isDeclaredInTarget(tag)) nonUnitTags.add(expressionText(tag, tag.getSourceFile()));
+          }
+        } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+          const r = resolver.resolveCallee(node.expression, ts.isNewExpression(node) ? "NEW" : "CALL");
+          if (r.kind === "UNIT") units.add(r.unit);
+          node.arguments?.forEach(reference);
+        } else if (ts.isJsxAttribute(node) && node.initializer && ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+          reference(node.initializer.expression);
+        }
+      });
+    }
+    return { units: [...units], nonUnitTags: [...nonUnitTags], excludedFile };
+  };
+
+  /** element の式とその子孫を、書いた順にたどる。`{page}` のように変数で置いた JSX は、その値の中もたどる。 */
+  const walkElement = (element: ts.Expression, visit: (node: ts.Node, inAttribute: boolean) => void): void => {
+    const visited = new Set<ts.Node>();
+    const walk = (node: ts.Node, inAttribute: boolean): void => {
+      if (visited.has(node)) return;
+      visited.add(node);
+      visit(node, inAttribute);
+      const inside = inAttribute || ts.isJsxAttributes(node);
+      if (ts.isJsxExpression(node) && node.expression) {
+        const value = valueOf(node.expression);
+        if (isJsx(value)) return walk(value, inside);
+      }
+      node.forEachChild((child) => walk(child, inside));
+    };
+    walk(element, false);
   };
 
   // オブジェクトの配列の書き方。outer は読んでいる途中の配列（互いを含む配列で止まるため）。

@@ -201,7 +201,12 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
         env.stderr(`警告：機能 ${sanitize(w.featureId)} の起点のシグネチャ ${sanitize(w.path)} に一致する単位がありません（ほかの起点の解析は続けます）。\n`);
         continue;
       }
-      const why = w.reason === "NO_ROUTE" ? "に一致するルートがありません" : "のルートの element が単位に当たりません";
+      const why =
+        w.reason === "NO_ROUTE"
+          ? "に一致するルートがありません"
+          : w.reason === "ELEMENT_PART_NOT_UNIT"
+            ? `のルートの element の中の部品 ${sanitize(w.tag ?? "")} が単位に当たりません`
+            : "のルートの element が単位に当たりません";
       env.stderr(`警告：機能 ${sanitize(w.featureId)} の起点のパス ${sanitize(w.path)} ${why}（ほかの起点の解析は続けます）。\n`);
     }
     env.stdout(`②到達解析が終わりました（機能 ${definition.features.length} 件、呼び出し箇所 ${graph.callSites.length} 件）\n`);
