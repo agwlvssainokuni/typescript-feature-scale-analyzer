@@ -46,11 +46,13 @@ export interface EntrypointDefinition {
   schemaVersion: string | undefined;
   /** 定義に書いた順。出力の並びは呼び出し側で featureId の辞書順にする。 */
   features: FeatureSpec[];
+  /** わざとどの機能にも割り当てないルート（任意）。割り当て忘れの警告から外すだけで、計測の結果は変えない。 */
+  ignoredRoutes: RouteSpec[];
 }
 
 const FEATURE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SCHEMA_VERSION_PATTERN = /^1\.[0-9]+$/;
-const TOP_KEYS = ["schemaVersion", "features"];
+const TOP_KEYS = ["schemaVersion", "features", "ignoredRoutes"];
 const FEATURE_KEYS = ["featureId", "description", "routes", "units"];
 /** `<相対パス>#<名前>`。どちらの側も空でなく、空白を含まない。 */
 const UNIT_SIGNATURE_PATTERN = /^[^#\s]+#[^#\s]+$/u;
@@ -125,6 +127,40 @@ export function parseEntrypoints(text: string, displayPath: string): EntrypointD
     }
   }
 
+  /** `- path: /orders` の並び（機能の routes と、最上位の ignoredRoutes）。 */
+  const readRoutePaths = (pair: Pair, name: string, item: string): RouteSpec[] => {
+    const rs = pair.value as YamlNode | null;
+    if (!isSeq(rs) || rs.items.length === 0) {
+      add(`${name} が 1 件以上の並びではありません`, item, rs ?? (pair.key as YamlNode), `${name} にルートのパスを 1 件以上書いてください。`);
+      return [];
+    }
+    const out: RouteSpec[] = [];
+    rs.items.forEach((rNode, j) => {
+      const rBase = `${item}[${j}]`;
+      const r = rNode as YamlNode;
+      if (!isMap(r)) {
+        add("ルートが対応表（マップ）ではありません", rBase, r, "- path: /orders のように書いてください。");
+        return;
+      }
+      checkUnknownKeys(r, ROUTE_KEYS, `${rBase}.`, add);
+      const pPair = findPair(r, "path");
+      if (!pPair) {
+        add("必須の項目 path がありません", `${rBase}.path`, r, "path にルートのパス（例：/orders）を書いてください。");
+        return;
+      }
+      const v = pPair.value as YamlNode | null;
+      if (!isScalar(v) || typeof v.value !== "string" || v.value.trim() === "") {
+        add("path が空でない文字列ではありません", `${rBase}.path`, v ?? (pPair.key as YamlNode), "path にルートのパス（例：/orders）を書いてください。");
+        return;
+      }
+      out.push({ path: v.value, line: lineOf(v) });
+    });
+    return out;
+  };
+
+  const ignoredPair = findPair(root, "ignoredRoutes");
+  const ignoredRoutes = ignoredPair ? readRoutePaths(ignoredPair, "ignoredRoutes", "ignoredRoutes") : [];
+
   const features: FeatureSpec[] = [];
   const featuresPair = findPair(root, "features");
   if (!featuresPair) {
@@ -168,7 +204,7 @@ export function parseEntrypoints(text: string, displayPath: string): EntrypointD
             description = v.value;
           }
         }
-        const routes: RouteSpec[] = [];
+        let routes: RouteSpec[] = [];
         const routesPair = findPair(item, "routes");
         const unitsPair = findPair(item, "units");
         if (!routesPair && !unitsPair) {
@@ -179,31 +215,7 @@ export function parseEntrypoints(text: string, displayPath: string): EntrypointD
             "routes にルートのパスを、または units に起点の関数のシグネチャを、1 件以上書いてください。",
           );
         } else if (routesPair) {
-          const rs = routesPair.value as YamlNode | null;
-          if (!isSeq(rs) || rs.items.length === 0) {
-            add("routes が 1 件以上の並びではありません", `${base}.routes`, rs ?? (routesPair.key as YamlNode), "routes にルートのパスを 1 件以上書いてください。");
-          } else {
-            rs.items.forEach((rNode, j) => {
-              const rBase = `${base}.routes[${j}]`;
-              const r = rNode as YamlNode;
-              if (!isMap(r)) {
-                add("ルートが対応表（マップ）ではありません", rBase, r, "- path: /orders のように書いてください。");
-                return;
-              }
-              checkUnknownKeys(r, ROUTE_KEYS, `${rBase}.`, add);
-              const pPair = findPair(r, "path");
-              if (!pPair) {
-                add("必須の項目 path がありません", `${rBase}.path`, r, "path にルートのパス（例：/orders）を書いてください。");
-                return;
-              }
-              const v = pPair.value as YamlNode | null;
-              if (!isScalar(v) || typeof v.value !== "string" || v.value.trim() === "") {
-                add("path が空でない文字列ではありません", `${rBase}.path`, v ?? (pPair.key as YamlNode), "path にルートのパス（例：/orders）を書いてください。");
-                return;
-              }
-              routes.push({ path: v.value, line: lineOf(v) });
-            });
-          }
+          routes = readRoutePaths(routesPair, "routes", `${base}.routes`);
         }
         const units: UnitSpec[] = [];
         if (unitsPair) {
@@ -239,7 +251,7 @@ export function parseEntrypoints(text: string, displayPath: string): EntrypointD
   }
 
   if (issues.length > 0) throw new InputError(sortIssues(issues));
-  return { schemaVersion, features };
+  return { schemaVersion, features, ignoredRoutes };
 }
 
 /** 字句の段階の確かめ：タグ・アンカー・別名・%TAG の指示・2 つめ以降の文書を、行つきの誤りにする。 */

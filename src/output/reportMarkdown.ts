@@ -20,8 +20,8 @@ import type { FractionTriple } from "../core/fraction.ts";
 import { UNRESOLVED_REASONS } from "../graph/callGraph.ts";
 import type { UnresolvedCall, UnresolvedReason } from "../graph/callGraph.ts";
 import { FLOW_MAX_CANDIDATES, FLOW_MAX_RETURN, FLOW_MAX_VIA } from "../graph/flowIndex.ts";
-import { describeWarning } from "../reach/reach.ts";
-import type { EntryPointWarning } from "../reach/reach.ts";
+import { describeWarning, routeComponentNames } from "../reach/reach.ts";
+import type { EntryPointWarning, RouteCoverage } from "../reach/reach.ts";
 import { formatStartedAt, writeNewFile } from "./runDirectory.ts";
 import { unmatchedWarning } from "../scan/exclude.ts";
 import type { ExcludeMatch } from "../scan/exclude.ts";
@@ -43,6 +43,7 @@ export interface ReportModel {
   /** 相対パスの辞書順。 */
   unparsedFiles: readonly { relativePath: string; reason: string }[];
   warnings: readonly EntryPointWarning[];
+  routeCoverage: RouteCoverage;
   externalCallCount: number;
   /** --exclude のパターンと当たったファイルの数（書いた順）。指定がなければ空（BR2.6）。 */
   excludes?: readonly ExcludeMatch[];
@@ -227,6 +228,22 @@ export function renderReport(m: ReportModel): string {
       push(row([tableCell(w.featureId), tableCell(w.path), tableCell(describeWarning(w))]));
     }
     push("");
+  }
+
+  push("### どの機能にも割り当てていないルート", "");
+  const { routeCount, unassigned, ignored } = m.routeCoverage;
+  if (routeCount === 0) {
+    push("ルートの定義を読み取れなかったので、割り当て忘れは確かめていません。", "");
+  } else if (unassigned.length === 0) {
+    push("どの機能にも割り当てていないルートはありません。", "");
+  } else {
+    push("これらの画面だけが使うコードは、未到達に入っています。機能の routes に足すか、わざと外すならエントリポイント定義の ignoredRoutes に書いてください。", "");
+    push(...header(["パス", "ファイル", "行", "描く部品"], ["l", "l", "r", "l"]));
+    for (const r of unassigned) push(row([tableCell(r.path), tableCell(r.relativePath), r.line, tableCell(routeComponentNames(r))]));
+    push("");
+  }
+  if (ignored.length > 0) {
+    push(`わざと外したルート（ignoredRoutes）：${ignored.map((r) => codeSpan(sanitize(r.path)) + (r.matched ? "" : "（一致するルートがありません）")).join("、")}`, "");
   }
 
   // 5. 算出方法

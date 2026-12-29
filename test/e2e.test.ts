@@ -290,6 +290,38 @@ test("references だけの tsconfig.json でも、対象を直接書いたとき
   }
 });
 
+test("どの機能にも割り当てていないルートを標準エラーと要確認に出し、ignoredRoutes に書いたものは出さない（終了コードは 0 のまま）", () => {
+  const defDir = fs.mkdtempSync(path.join(os.tmpdir(), "fsa-"));
+  const definition = (name: string, extra: string[]): string => {
+    const file = path.join(defDir, name);
+    fs.writeFileSync(file, ["features:", "  - featureId: ORDERS", "    routes:", "      - path: /orders", ...extra, ""].join("\n"));
+    return file;
+  };
+  const analyze = (file: string): Run => run((outDir) => ["analyze", "--project-root", FIXTURE, "--entrypoints", file, "--output-dir", outDir]);
+  const section = (r: Run): string => fs.readFileSync(path.join(runDirOf(r), "report.md"), "utf8").split("### どの機能にも割り当てていないルート\n\n")[1]!.split("\n## ")[0]!;
+  const forgotten = analyze(definition("forgotten.yaml", []));
+  const ignored = analyze(definition("ignored.yaml", ["ignoredRoutes:", "  - path: /customers", "  - path: /gone"]));
+  const full = run(analyzeArgs);
+  try {
+    assert.equal(forgotten.code, 0);
+    assert.equal(
+      forgotten.stderr,
+      "警告：ルート /customers（src/App.tsx:10、CustomersPage）をどの機能にも割り当てていません。\n" +
+        "  この画面だけが使うコードは未到達に入ります。機能の routes に足すか、わざと外すならエントリポイント定義の ignoredRoutes に書いてください。\n",
+    );
+    assert.match(section(forgotten), /\| \/customers \| src\/App\.tsx \| 10 \| CustomersPage \|/);
+    assert.equal(ignored.code, 0);
+    assert.equal(ignored.stderr, "警告：ignoredRoutes のパス /gone に一致するルートがありません。\n");
+    assert.match(section(ignored), /^どの機能にも割り当てていないルートはありません。\n\nわざと外したルート（ignoredRoutes）：`\/customers`、`\/gone`（一致するルートがありません）\n/);
+    assert.match(section(full), /^どの機能にも割り当てていないルートはありません。\n/);
+    // 警告するだけで、計測の結果は変えない
+    assert.deepEqual(grandTotalsOf(forgotten), grandTotalsOf(full));
+  } finally {
+    for (const r of [forgotten, ignored, full]) cleanup(r);
+    fs.rmSync(defDir, { recursive: true, force: true });
+  }
+});
+
 /** reconciliation.json の全体総量。 */
 function grandTotalsOf(r: Run): Record<"code" | "comment" | "blank", number> {
   const rec = JSON.parse(fs.readFileSync(path.join(runDirOf(r), "result", "reconciliation.json"), "utf8")) as {

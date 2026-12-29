@@ -15,7 +15,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { computeReach } from "../src/reach/reach.ts";
+import { checkRouteCoverage, computeReach } from "../src/reach/reach.ts";
 import type { RouteEntry } from "../src/graph/routes.ts";
 import type { CallSite } from "../src/graph/callGraph.ts";
 import type { Unit } from "../src/measure/units.ts";
@@ -36,7 +36,7 @@ function unit(signature: string): Unit {
 }
 
 function route(path: string, elementSig: string | undefined): RouteEntry {
-  return { path, relativePath: "src/router.tsx", line: 1, elementTag: elementSig, elementUnits: elementSig ? [unit(elementSig)] : [], elementNonUnitTags: [] };
+  return { path, relativePath: "src/router.tsx", line: 1, elementTag: elementSig, elementUnits: elementSig ? [unit(elementSig)] : [], elementWrappers: [], elementNonUnitTags: [] };
 }
 
 function call(caller: string, callee: string): CallSite {
@@ -193,4 +193,29 @@ test("どの機能も到達しない単位が渡した関数は、受け取っ�
     passed("l#send", "app#currentLanguage", ["app#install>l#setLanguage"]),
   ];
   assert.deepEqual(reachedBy([unitFeature("A", "p#A")], sites), { A: ["app#currentLanguage", "l#mapAll", "l#send", "p#A"] });
+});
+
+test("どの機能にも割り当てていないルートを集める：転送だけ・除外した画面・units に書いた画面・ignoredRoutes は除く", () => {
+  const guard = unit("g#Guard");
+  const wrapped = (path: string, page: string): RouteEntry => ({ ...route(path, undefined), elementUnits: [guard, unit(page)], elementWrappers: [guard] });
+  const routes: RouteEntry[] = [
+    route("/orders", "p#Orders"),
+    route("/orders/:id", "p#Order"),
+    route("/moved", undefined), // <Navigate> だけ、または path だけのルート
+    { ...route("/hoc", undefined), elementNonUnitTags: ["Hoc"] },
+    { ...route("/excluded", undefined), elementNonUnitTags: ["Ex"], elementExcludedFile: "src/Ex.tsx" },
+    wrapped("/users", "p#Users"),
+    wrapped("/groups", "p#Groups"),
+    route("/admin", "p#Admin"),
+    route("/*", "p#NotFound"),
+  ];
+  const features: FeatureSpec[] = [
+    { featureId: "ORDERS", description: undefined, routes: [{ path: "orders/", line: 1 }] },
+    // 包む部品だけが合っても、中の画面（Groups）を割り当てたことにはしない
+    { featureId: "USERS", description: undefined, routes: [], units: [{ signature: "g#Guard", line: 2 }, { signature: "p#Users", line: 3 }] },
+  ];
+  const coverage = checkRouteCoverage(features, routes, [{ path: "*", line: 5 }, { path: "/admin/", line: 6 }, { path: "/old", line: 7 }]);
+  assert.deepEqual(coverage.unassigned.map((r) => r.path), ["/orders/:id", "/hoc", "/groups"]);
+  assert.deepEqual(coverage.ignored, [{ path: "*", matched: true }, { path: "/admin/", matched: true }, { path: "/old", matched: false }]);
+  assert.equal(coverage.routeCount, 9);
 });

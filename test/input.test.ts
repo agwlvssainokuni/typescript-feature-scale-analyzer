@@ -182,3 +182,14 @@ test("アンカー・別名・タグ・2 つめの文書は行つきの誤り（
   const docs = issuesOf("features:\n  - featureId: A\n    routes:\n      - path: /a\n---\nfeatures: []\n");
   assert.deepEqual(docs.map((i) => [i.line, i.reason]), [[5, "2 つめ以降の文書は使えません"]]);
 });
+
+test("ignoredRoutes（わざと機能に割り当てないルート）を読み、書き方の誤りは routes と同じように集める", () => {
+  const features = ["features:", "  - featureId: A", "    routes:", "      - path: /a"];
+  const def = parseEntrypoints([...features, "ignoredRoutes:", "  - path: /admin", '  - path: "*"', ""].join("\n"), "entrypoints.yaml");
+  assert.deepEqual(def.ignoredRoutes, [{ path: "/admin", line: 6 }, { path: "*", line: 7 }]);
+  assert.deepEqual(parseEntrypoints([...features, ""].join("\n"), "entrypoints.yaml").ignoredRoutes, []);
+
+  const issues = issuesOf([...features, "ignoredRoutes:", "  - /admin", "  - path: ''", "  - path: /b", "    why: x", ""].join("\n"));
+  assert.deepEqual(issues.map((i) => [i.line, i.item]), [[6, "ignoredRoutes[0]"], [7, "ignoredRoutes[1].path"], [9, "ignoredRoutes[2].why"]]);
+  assert.deepEqual(issuesOf([...features, "ignoredRoutes: []", ""].join("\n")).map((i) => i.item), ["ignoredRoutes"]);
+});

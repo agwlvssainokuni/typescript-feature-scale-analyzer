@@ -16,7 +16,7 @@
 import { InputError } from "../core/errors.ts";
 import type { InputIssue } from "../core/errors.ts";
 import { compareStrings } from "../scan/project.ts";
-import type { FeatureSpec } from "../input/entrypoints.ts";
+import type { FeatureSpec, RouteSpec } from "../input/entrypoints.ts";
 import type { CallSite, Passing } from "../graph/callGraph.ts";
 import { normalizeRoutePath } from "../graph/routes.ts";
 import type { RouteEntry } from "../graph/routes.ts";
@@ -105,6 +105,39 @@ function excludedEntryPointIssues(
     }
   }
   return issues;
+}
+
+/** 読み取ったルートが、機能にもれなく割り当ててあるか。 */
+export interface RouteCoverage {
+  /** 読み取ったルートの数。0 なら、割り当て忘れを確かめられない。 */
+  routeCount: number;
+  /** どの機能にも割り当てていないルート（パス・相対パス・行の順）。 */
+  unassigned: RouteEntry[];
+  /** 定義の ignoredRoutes（書いた順）と、一致するルートがあるか。 */
+  ignored: { path: string; matched: boolean }[];
+}
+
+/**
+ * どの機能にも割り当てていないルートを探す。割り当て忘れた画面だけが使うコードは、黙って未到達に入るため。
+ * 機能の routes にパスがあるか、画面の単位が機能の units にあれば割り当て済みとする（包む部品だけでは割り当てとしない）。
+ * 転送だけのルートのように自前の部品を描かないものと、画面を --exclude で外したものは、計測に関わらないので数えない。
+ */
+export function checkRouteCoverage(features: readonly FeatureSpec[], routes: readonly RouteEntry[], ignoredRoutes: readonly RouteSpec[]): RouteCoverage {
+  const paths = new Set(routes.map((r) => r.path));
+  const handled = new Set([...features.flatMap((f) => f.routes), ...ignoredRoutes].map((r) => normalizeRoutePath(r.path)));
+  const units = new Set(features.flatMap((f) => f.units ?? []).map((u) => u.signature));
+  const unassigned = routes.filter((r) => {
+    if (handled.has(r.path) || r.elementExcludedFile !== undefined) return false;
+    if (r.elementUnits.length === 0) return r.elementNonUnitTags.length > 0;
+    const screens = r.elementUnits.filter((u) => !r.elementWrappers.includes(u));
+    return !(screens.length > 0 ? screens : r.elementUnits).some((u) => units.has(u.signature));
+  });
+  return { routeCount: routes.length, unassigned, ignored: ignoredRoutes.map((r) => ({ path: r.path, matched: paths.has(normalizeRoutePath(r.path)) })) };
+}
+
+/** ルートの element が描く部品の名前（表示用）。 */
+export function routeComponentNames(route: RouteEntry): string {
+  return [...route.elementUnits.map((u) => u.name), ...route.elementNonUnitTags].join("、");
 }
 
 export interface ReachResult {

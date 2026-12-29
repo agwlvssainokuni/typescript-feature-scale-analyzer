@@ -28,7 +28,7 @@ import { readSource } from "./measure/lines.ts";
 import { measureFile } from "./measure/units.ts";
 import { buildCallGraph, createAnalysisContext } from "./graph/callGraph.ts";
 import { readRoutes } from "./graph/routes.ts";
-import { checkExcludedEntryPoints, computeReach } from "./reach/reach.ts";
+import { checkExcludedEntryPoints, checkRouteCoverage, computeReach, routeComponentNames } from "./reach/reach.ts";
 import { allocate, reconcile } from "./allocation/allocate.ts";
 import type { AllocationResult } from "./allocation/allocate.ts";
 import { createRunDirectory } from "./output/runDirectory.ts";
@@ -209,6 +209,17 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
             : "のルートの element が単位に当たりません";
       env.stderr(`警告：機能 ${sanitize(w.featureId)} の起点のパス ${sanitize(w.path)} ${why}（ほかの起点の解析は続けます）。\n`);
     }
+    const coverage = checkRouteCoverage(definition.features, routeTable.routes, definition.ignoredRoutes);
+    for (const r of coverage.ignored) {
+      if (!r.matched) env.stderr(`警告：ignoredRoutes のパス ${sanitize(r.path)} に一致するルートがありません。\n`);
+    }
+    for (const r of coverage.unassigned) {
+      env.stderr(`警告：ルート ${sanitize(r.path)}（${sanitize(r.relativePath)}:${r.line}、${sanitize(routeComponentNames(r))}）をどの機能にも割り当てていません。\n`);
+    }
+    if (coverage.unassigned.length > 0) {
+      const which = coverage.unassigned.length === 1 ? "この画面" : "これらの画面";
+      env.stderr(`  ${which}だけが使うコードは未到達に入ります。機能の routes に足すか、わざと外すならエントリポイント定義の ignoredRoutes に書いてください。\n`);
+    }
     env.stdout(`②到達解析が終わりました（機能 ${definition.features.length} 件、呼び出し箇所 ${graph.callSites.length} 件）\n`);
 
     // ③ 按分と出力
@@ -235,6 +246,7 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
       unresolved: graph.unresolved,
       unparsedFiles,
       warnings: reach.warnings,
+      routeCoverage: coverage,
       externalCallCount: graph.externalCallCount,
       excludes: scanned.excludeMatches,
       referencedConfigs: scanned.referencedConfigs,

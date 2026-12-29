@@ -32,6 +32,8 @@ export interface RouteEntry {
   elementTag: string | undefined;
   /** element の式が使う単位（書いた順）と、lazy で読む部品の単位。画面を包む部品（ProtectedRoute など）と中の画面の両方を含む。当たらなければ空。 */
   elementUnits: Unit[];
+  /** elementUnits のうち、中に別の要素を書いて包む部品（ProtectedRoute など）。 */
+  elementWrappers: Unit[];
   /** element の要素のうち、対象のファイルに宣言があるのに単位に当たらない部品のタグの文（別の関数で作った部品など）。 */
   elementNonUnitTags: string[];
   /** element の要素のタグの宣言が --exclude で外したファイルにあれば、その相対パス（起点の誤りに使う。BR2.5）。 */
@@ -165,11 +167,11 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
       const tag = jsxTagName(element);
       elementTag = expressionText(tag, tag.getSourceFile());
     }
-    const { units, nonUnitTags, excludedFile: excludedElement } = readElement(element);
+    const { units, wrappers, nonUnitTags, excludedFile: excludedElement } = readElement(element);
     const loaded = lazy ? resolver.resolveRouteLazy(lazy) : {};
     if (loaded.unit) units.push(loaded.unit);
     const excludedFile = excludedElement ?? loaded.excludedFile;
-    const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnits: units, elementNonUnitTags: nonUnitTags };
+    const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnits: units, elementWrappers: wrappers, elementNonUnitTags: nonUnitTags };
     if (excludedFile !== undefined) entry.elementExcludedFile = excludedFile;
     routes.push(entry);
   };
@@ -207,21 +209,23 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
    * element の式が使う単位を集める。式全体をそのルートの画面を描くコードとみなし、呼び出しのグラフと同じ規則で読む
    * （JSX の要素・呼び出し・new・引数と属性の値にある単位の参照）。包む部品だけでなく、中の画面も起点になる。
    */
-  const readElement = (element: ts.Expression | undefined): { units: Unit[]; nonUnitTags: string[]; excludedFile: string | undefined } => {
+  const readElement = (element: ts.Expression | undefined): { units: Unit[]; wrappers: Unit[]; nonUnitTags: string[]; excludedFile: string | undefined } => {
     const units = new Set<Unit>();
+    const wrappers = new Set<Unit>();
     const nonUnitTags = new Set<string>();
     let excludedFile: string | undefined;
     if (element) {
       walkElement(element, (node, inAttribute) => {
         const used = usedUnitsOf(node);
         for (const u of used) units.add(u);
+        if (ts.isJsxOpeningElement(node)) for (const u of used) wrappers.add(u);
         // 属性に書いた部品（読み込み中の表示など）は画面そのものではないので、当たらなくても誤りや警告にしない。
         if (used.length > 0 || inAttribute || !isComponentTag(node)) return;
         excludedFile ??= resolver.excludedFileOf(node.tagName);
         if (resolver.isDeclaredInTarget(node.tagName)) nonUnitTags.add(expressionText(node.tagName, node.getSourceFile()));
       });
     }
-    return { units: [...units], nonUnitTags: [...nonUnitTags], excludedFile };
+    return { units: [...units], wrappers: [...wrappers], nonUnitTags: [...nonUnitTags], excludedFile };
   };
 
   /**
