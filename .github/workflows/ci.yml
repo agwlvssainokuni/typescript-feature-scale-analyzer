@@ -1,0 +1,63 @@
+# Copyright 2026 agwlvssainokuni
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# 手元と同じ検査を流す。使う Actions はコミットのハッシュで固定する（コメントは版の名前）。秘密情報は使わない。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (Node ${{ matrix.node }})
+    strategy:
+      # 片方の版で失敗しても、もう片方は最後まで動かす
+      fail-fast: false
+      matrix:
+        # package.json の engines の下限と、開発に使う版
+        node: ["24", "26"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      # テストは main() を関数として呼ぶので、コマンドとして起動して終わりまで動くことをここで確かめる
+      - name: コマンドとして動かす
+        run: |
+          set -euo pipefail
+          npm run fsa -- analyze \
+            --project-root test/fixtures/react-app \
+            --entrypoints test/fixtures/react-app/entrypoints.yaml \
+            --output-dir "${RUNNER_TEMP}/fsa-out"
+          cat "${RUNNER_TEMP}"/fsa-out/*/report.md >> "${GITHUB_STEP_SUMMARY}"
