@@ -333,3 +333,22 @@ test("共通部品が呼ぶ関数は、それを渡した画面の機能だけ�
     "pages/UsersPage#UsersPage",
   ]);
 });
+
+test("オブジェクトにまとめた関数は、typeof の型で受けても、省略記法・名前を変えたプロパティ・入れ子のどれでも、もとの関数へ届く", () => {
+  const ctx = contextOf([], path.join(import.meta.dirname, "fixtures", "callback-app"));
+  const g = buildCallGraph(ctx, readRoutes(ctx).excludedNodeKeys);
+  const hook = "src/pages/OrdersPage.tsx#useOrders";
+  assert.deepEqual(calleesAt(g, hook, 6), ["src/lib/orderApi.ts#listOrders"]);
+  assert.deepEqual(calleesAt(g, hook, 7), ["src/lib/orderApi.ts#removeOrder"]);
+  assert.deepEqual(calleesAt(g, hook, 8), ["src/lib/orderApi.ts#purgeOrders"]);
+  // フックが返すオブジェクトの関数は、フックの中で作った関数なので、フックへの辺になる
+  assert.deepEqual(calleesAt(g, "src/pages/OrdersPage.tsx#OrdersPage", 15), ["src/pages/OrdersPage.tsx#useOrders"]);
+  // 引数に渡すだけのときは、関数そのものを渡したときと同じ参照の辺になる
+  assert.deepEqual(
+    g.callSites.filter((c) => c.kind === "REFERENCE" && c.callerSignature === "src/pages/OrdersPage.tsx#OrdersPage").map((c) => c.calleeSignature),
+    ["src/lib/orderApi.ts#refreshOrders"],
+  );
+  assert.deepEqual(g.unresolved.filter((u) => u.relativePath === "src/pages/OrdersPage.tsx"), []);
+  // オブジェクトはモジュールの直下で作られるので、渡した側の条件は付かない
+  assert.ok(g.callSites.filter((c) => c.calleeSignature.startsWith("src/lib/orderApi.ts#")).every((c) => c.passedBy === undefined));
+});

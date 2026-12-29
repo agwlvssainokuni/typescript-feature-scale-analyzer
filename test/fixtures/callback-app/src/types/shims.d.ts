@@ -5,3 +5,6 @@ declare namespace JSX {
     [name: string]: any;
   }
 }
+
+// 渡した関数を後で呼ぶ、外部の関数。
+declare function startLater(task: () => void): void;

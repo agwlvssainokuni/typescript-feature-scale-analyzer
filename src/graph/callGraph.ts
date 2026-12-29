@@ -22,7 +22,7 @@ import type { ScannedProject } from "../scan/project.ts";
 import { lineOfPosition } from "../measure/lines.ts";
 import { nodeKey } from "../measure/units.ts";
 import type { ClassInfo, FileMeasurement, Unit } from "../measure/units.ts";
-import { FLOW_MAX_CANDIDATES, FlowIndex } from "./flowIndex.ts";
+import { FLOW_MAX_CANDIDATES, FLOW_MAX_VIA, FlowIndex } from "./flowIndex.ts";
 import type { FlowValue } from "./flowIndex.ts";
 
 export type UnresolvedReason =
@@ -335,6 +335,9 @@ export class Resolver {
       }
       return "VALUE_HOLDER";
     }
+    // オブジェクトのリテラルのプロパティ（`const api = { load }` の load）。型の注釈がないか `typeof api` で受けると、
+    // メンバーの宣言はこの節そのものになる。
+    if (ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl)) return "VALUE_HOLDER";
     return undefined;
   }
 
@@ -502,13 +505,33 @@ export class Resolver {
     }
   }
 
+  /** オブジェクトのリテラルのプロパティの記号なら、その値の識別子・プロパティのアクセスが指す記号。それ以外はそのまま返す。 */
+  private throughObjectLiteral(symbol: ts.Symbol | undefined): ts.Symbol | undefined {
+    let s = symbol;
+    // 値が自分自身に戻る形（循環）でも止まるように、値の流れと同じ段数で打ち切る。
+    for (let i = 0; i < FLOW_MAX_VIA; i++) {
+      const [d, ...rest] = ts.declarationsOf(s);
+      if (!d || rest.length > 0) return s;
+      let next: ts.Symbol | undefined;
+      if (ts.isShorthandPropertyAssignment(d)) {
+        next = this.ctx.checker.getShorthandAssignmentValueSymbol(d);
+        if (next && (next.flags & ts.SymbolFlags.Alias) !== 0) next = this.ctx.checker.getAliasedSymbol(next);
+      } else if (ts.isPropertyAssignment(d)) {
+        const v = stripParens(d.initializer);
+        next = ts.isIdentifier(v) ? this.symbolAt(v) : ts.isPropertyAccessExpression(v) ? this.symbolAt(v.name) : undefined;
+      }
+      if (!next) return s;
+      s = next;
+    }
+    return s;
+  }
+
   /** 値として渡す参照（識別子かプロパティのアクセス）が単位を指せば、その単位。 */
   resolveReference(expr: ts.Expression): Unit | undefined {
     const e = stripParens(expr);
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return undefined;
     try {
-      const symbol = this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e);
-      const decls = ts.declarationsOf(symbol);
+      const decls = ts.declarationsOf(this.throughObjectLiteral(this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e)));
       if (decls.length === 0) return undefined;
       const r = this.fromDeclarations(decls, "CALL");
       return r.kind === "UNIT" ? r.unit : undefined;
