@@ -332,3 +332,91 @@ test("パスの正規化と結合（FR5.1・FR5.2）", () => {
   assert.equal(joinRoutePath("/", "customers"), "/customers");
   assert.equal(joinRoutePath("/orders", ":id"), "/orders/:id");
 });
+
+test("変数で渡したルートの定義を読む：取り込んだ配列・children と展開の変数・1 件ずつの変数・定数のパス", () => {
+  const { routes } = analyze({
+    "src/pages.tsx": [
+      "export function Shell() { return null; }",
+      "export function Login() { return null; }",
+      "export function Home() { return null; }",
+      "export function Users() { return null; }",
+      "export function Groups() { return null; }",
+      "export function Help() { return null; }",
+    ].join("\n"),
+    "src/paths.ts": 'export const PATHS = { login: "/login", admin: { root: "admin" } } as const;\nexport const HELP = "/help";\n',
+    "src/adminRoutes.tsx": [
+      'import { Groups, Users } from "./pages";',
+      'const groups = { path: "groups", element: <Groups /> };',
+      'export default [{ path: "users", element: <Users /> }, groups];',
+    ].join("\n"),
+    "src/routes.tsx": [
+      'import adminRoutes from "./adminRoutes";',
+      'import { Help, Home, Login, Shell } from "./pages";',
+      'import { HELP, PATHS as P } from "./paths";',
+      "const extra = [{ path: HELP, element: <Help /> }];",
+      "const home = <Home />;",
+      "export const routes = [",
+      "  { path: P.login, element: <Login /> },",
+      "  { element: <Shell />, children: [{ index: true, element: home }, { path: P.admin.root, children: adminRoutes }] },",
+      "  ...extra,",
+      "] satisfies object[];",
+    ].join("\n"),
+    "src/App.tsx": [
+      'import { createBrowserRouter } from "react-router";',
+      'import { routes as appRoutes } from "./routes";',
+      "export function App() { return createBrowserRouter(appRoutes); }",
+      // 同じ配列を 2 回渡しても、ルートは 1 度だけ読む
+      "export function Preview() { return createBrowserRouter(appRoutes); }",
+    ].join("\n"),
+  });
+  // 相対パスと行は、ルータを作るところではなく、そのルートを書いたところ
+  assert.deepEqual(
+    routes.routes.map((r) => [r.path, r.relativePath, r.line, r.elementUnit?.signature]),
+    [
+      ["/", "src/routes.tsx", 8, "src/pages.tsx#Home"],
+      ["/admin", "src/routes.tsx", 8, undefined],
+      ["/admin/groups", "src/adminRoutes.tsx", 2, "src/pages.tsx#Groups"],
+      ["/admin/users", "src/adminRoutes.tsx", 3, "src/pages.tsx#Users"],
+      ["/help", "src/routes.tsx", 4, "src/pages.tsx#Help"],
+      ["/login", "src/routes.tsx", 7, "src/pages.tsx#Login"],
+    ],
+  );
+});
+
+test("変数で渡したルートのうち、値が決まらないもの（引数・let・関数の戻り値）は読まず、互いを含む配列でも止まる", () => {
+  const { routes } = analyze({
+    "src/pages.tsx": "export function A() { return null; }\nexport function B() { return null; }\n",
+    "src/router.tsx": [
+      'import { createBrowserRouter } from "react-router";',
+      'import { A, B } from "./pages";',
+      'let changing = [{ path: "/let", element: <A /> }];',
+      "changing = [];",
+      'const build = () => [{ path: "/built", element: <A /> }];',
+      'const outer: any[] = [{ path: "outer", element: <A />, children: inner }];',
+      'const inner: any[] = [{ path: "inner", element: <B />, children: outer }];',
+      "export function make(given: any[]) {",
+      "  return [createBrowserRouter(given), createBrowserRouter(changing), createBrowserRouter(build()), createBrowserRouter(outer)];",
+      "}",
+    ].join("\n"),
+  });
+  assert.deepEqual(routes.routes.map((r) => r.path), ["/outer", "/outer/inner"]);
+});
+
+test("<Route> の path に書いた定数も読み、変数に入れた element の JSX は呼び出し箇所に数えない", () => {
+  const { routes, graph } = analyze({
+    "src/pages.tsx": "export function A() { return null; }\nexport function B() { return null; }\n",
+    "src/App.tsx": [
+      'import { Routes, Route, createBrowserRouter } from "react-router";',
+      'import { A, B } from "./pages";',
+      'const LIST = "/list";',
+      "export function App() {",
+      '  const routes = [{ path: "/b", element: <B /> }];',
+      "  createBrowserRouter(routes);",
+      "  return <Routes><Route path={LIST} element={<A />} /></Routes>;",
+      "}",
+    ].join("\n"),
+  });
+  assert.deepEqual(routes.routes.map((r) => [r.path, r.elementUnit?.signature]), [["/b", "src/pages.tsx#B"], ["/list", "src/pages.tsx#A"]]);
+  // 画面を起点でなく App の呼び出しに数えると、App に届いた機能へ画面が混ざる
+  assert.deepEqual(graph.callSites.filter((c) => c.kind === "JSX").map((c) => c.calleeSignature), []);
+});

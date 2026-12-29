@@ -20,6 +20,7 @@ import { nodeKey } from "../measure/units.ts";
 import type { Unit } from "../measure/units.ts";
 import { Resolver, expressionText, isIntrinsicTag } from "./callGraph.ts";
 import type { AnalysisContext } from "./callGraph.ts";
+import { stripExpression } from "./flowIndex.ts";
 
 /** 読み取ったルート（path のないレイアウトのルートは含めない）。 */
 export interface RouteEntry {
@@ -54,12 +55,6 @@ export function joinRoutePath(parent: string, child: string): string {
   return normalizeRoutePath(`${parent}/${child}`);
 }
 
-function stripParens(e: ts.Expression): ts.Expression {
-  let x = e;
-  while (ts.isParenthesizedExpression(x)) x = x.expression;
-  return x;
-}
-
 function propertyName(name: ts.PropertyName): string | undefined {
   if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
   return undefined;
@@ -81,108 +76,163 @@ function tagText(tag: ts.JsxTagNameExpression): string | undefined {
   return undefined;
 }
 
-/** 対象のファイルから React Router のルート定義を読み取る（FR5.1）。 */
+/** 識別子・プロパティのアクセスが指す、const の変数の初期値かオブジェクトのプロパティの値。1 つに決まらなければ undefined。 */
+function initializerOf(checker: ts.Checker, e: ts.Identifier | ts.PropertyAccessExpression): ts.Expression | undefined {
+  const name = ts.isIdentifier(e) ? e : e.name;
+  let s = ts.isShorthandPropertyAssignment(name.parent) ? checker.getShorthandAssignmentValueSymbol(name.parent) : checker.getSymbolAtLocation(name);
+  if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = checker.getAliasedSymbol(s);
+  const [d, ...rest] = ts.declarationsOf(s);
+  if (!d || rest.length > 0) return undefined;
+  if (ts.isVariableDeclaration(d)) return ts.isIdentifier(d.name) && (d.parent.flags & ts.NodeFlags.Const) !== 0 ? d.initializer : undefined;
+  if (ts.isPropertyAssignment(d)) return d.initializer;
+  if (ts.isShorthandPropertyAssignment(d)) return d.name as ts.Identifier;
+  if (ts.isExportAssignment(d)) return d.expression;
+  return undefined;
+}
+
+/**
+ * 対象のファイルから React Router のルート定義を読み取る（FR5.1）。
+ * 配列・ルートのオブジェクト・パス・element は、その場に書いたもののほか、const の変数とオブジェクトのプロパティを
+ * 通したもの（別のファイルから取り込んだものを含む）も読む。引数・let・関数の戻り値のように、値が 1 つに決まらないものは読まない。
+ */
 export function readRoutes(ctx: AnalysisContext): RouteTable {
   const resolver = new Resolver(ctx);
   const routes: RouteEntry[] = [];
   const excludedNodeKeys = new Set<string>();
+  const fileOf = new Map(ctx.sourceFiles.map((f) => [f.sourceFile, f]));
+  /** 読んだルート（節の鍵とパス）。同じ配列を 2 か所で使っても、1 度だけ数える。 */
+  const seen = new Set<string>();
 
-  for (const { relativePath, sourceFile: sf, measurement } of ctx.sourceFiles) {
-    const lines = measurement.profile.lines;
-
-    const addRoute = (routePath: string, at: ts.Node, element: ts.Expression | undefined): void => {
-      let elementTag: string | undefined;
-      let elementUnit: Unit | undefined;
-      let elementExcludedFile: string | undefined;
-      if (element && (ts.isJsxElement(element) || ts.isJsxSelfClosingElement(element))) {
-        const tag = jsxTagName(element);
-        elementTag = expressionText(tag, sf);
-        if (!isIntrinsicTag(tag)) {
-          const r = resolver.resolveCallee(tag, "JSX");
-          if (r.kind === "UNIT") elementUnit = r.unit;
-          else elementExcludedFile = resolver.excludedFileOf(tag);
-        }
+  /** 式の値を書いた式。変数・プロパティの参照を、その値までたどる。たどれないところで止め、そこの式を返す。 */
+  const valueOf = (expression: ts.Expression): ts.Expression => {
+    const visited = new Set<ts.Node>();
+    let e = stripExpression(expression);
+    while (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
+      if (visited.has(e)) break;
+      visited.add(e);
+      let next: ts.Expression | undefined;
+      try {
+        next = initializerOf(ctx.checker, e);
+      } catch {
+        // 型チェッカーの例外は、値が決まらないものとして扱う（推測でルートを作らない）。
       }
-      const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnit };
-      if (elementExcludedFile !== undefined) entry.elementExcludedFile = elementExcludedFile;
-      routes.push(entry);
-    };
+      // 除外したファイルと外部の依存の中は読まない。
+      if (!next || !fileOf.has(next.getSourceFile())) break;
+      e = stripExpression(next);
+    }
+    return e;
+  };
 
-    const excludeElement = (element: ts.Expression | undefined): ts.Expression | undefined => {
-      if (!element) return undefined;
-      const e = stripParens(element);
-      excludedNodeKeys.add(nodeKey(relativePath, e));
-      return e;
-    };
+  const addRoute = (routePath: string, at: ts.Node, element: ts.Expression | undefined): void => {
+    const { relativePath, measurement } = fileOf.get(at.getSourceFile())!;
+    const { lines } = measurement.profile;
+    const sf = at.getSourceFile();
+    const key = `${routePath}\n${nodeKey(relativePath, at)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    let elementTag: string | undefined;
+    let elementUnit: Unit | undefined;
+    let elementExcludedFile: string | undefined;
+    if (element && (ts.isJsxElement(element) || ts.isJsxSelfClosingElement(element))) {
+      const tag = jsxTagName(element);
+      elementTag = expressionText(tag, tag.getSourceFile());
+      if (!isIntrinsicTag(tag)) {
+        const r = resolver.resolveCallee(tag, "JSX");
+        if (r.kind === "UNIT") elementUnit = r.unit;
+        else elementExcludedFile = resolver.excludedFileOf(tag);
+      }
+    }
+    const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnit };
+    if (elementExcludedFile !== undefined) entry.elementExcludedFile = elementExcludedFile;
+    routes.push(entry);
+  };
 
-    // オブジェクトの配列の書き方。
-    const readObjectRoutes = (array: ts.ArrayLiteralExpression, parent: string): void => {
-      for (const item of array.elements) {
-        const obj = stripParens(item);
-        if (!ts.isObjectLiteralExpression(obj)) continue;
-        let routePath: string | undefined;
-        let index = false;
-        let element: ts.Expression | undefined;
-        let children: ts.ArrayLiteralExpression | undefined;
-        for (const prop of obj.properties) {
-          if (!ts.isPropertyAssignment(prop)) continue;
-          const name = propertyName(prop.name);
-          const value = stripParens(prop.initializer);
-          if (name === "path" && ts.isStringLiteralLikeNode(value)) routePath = value.text;
-          else if (name === "index" && value.kind === ts.SyntaxKind.TrueKeyword) index = true;
-          else if (name === "element") element = excludeElement(prop.initializer);
-          else if (name === "children" && ts.isArrayLiteralExpression(value)) children = value;
-        }
-        // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
-        const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
-        if (own !== undefined) addRoute(own, obj, element);
-        if (children) readObjectRoutes(children, own ?? parent);
-      }
-    };
+  const excludeElement = (element: ts.Expression | undefined): ts.Expression | undefined => {
+    if (!element) return undefined;
+    const e = valueOf(element);
+    excludedNodeKeys.add(nodeKey(fileOf.get(e.getSourceFile())!.relativePath, e));
+    return e;
+  };
 
-    // JSX の書き方：<Routes> の中の <Route>。
-    const attr = (e: ts.JsxElement | ts.JsxSelfClosingElement, name: string): ts.JsxAttribute | undefined => {
-      const attrs = ts.isJsxElement(e) ? e.openingElement.attributes : e.attributes;
-      for (const a of attrs.properties) {
-        if (ts.isJsxAttribute(a) && ts.isIdentifier(a.name) && a.name.text === name) return a;
+  // オブジェクトの配列の書き方。outer は読んでいる途中の配列（互いを含む配列で止まるため）。
+  const readObjectRoutes = (routesExpression: ts.Expression, parent: string, outer: readonly ts.Node[] = []): void => {
+    const array = valueOf(routesExpression);
+    if (!ts.isArrayLiteralExpression(array) || outer.includes(array)) return;
+    const inside = [...outer, array];
+    for (const item of array.elements) {
+      if (ts.isSpreadElement(item)) {
+        readObjectRoutes(item.expression, parent, inside);
+        continue;
       }
-      return undefined;
-    };
-    const readJsxRoutes = (children: ts.NodeArray<ts.JsxChild>, parent: string): void => {
-      for (const child of children) {
-        if (!ts.isJsxElement(child) && !ts.isJsxSelfClosingElement(child)) continue;
-        if (tagText(jsxTagName(child)) !== "Route") continue;
-        let routePath: string | undefined;
-        const pathAttr = attr(child, "path");
-        const init = pathAttr?.initializer;
-        if (init && ts.isStringLiteral(init)) routePath = init.text;
-        else if (init && ts.isJsxExpression(init) && init.expression && ts.isStringLiteralLikeNode(init.expression)) routePath = init.expression.text;
-        const indexAttr = attr(child, "index");
-        const index =
-          indexAttr !== undefined &&
-          (indexAttr.initializer === undefined ||
-            (ts.isJsxExpression(indexAttr.initializer) && indexAttr.initializer.expression?.kind === ts.SyntaxKind.TrueKeyword));
-        const elInit = attr(child, "element")?.initializer;
-        const element = elInit && ts.isJsxExpression(elInit) && elInit.expression ? excludeElement(elInit.expression) : undefined;
-        // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
-        const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
-        if (own !== undefined) addRoute(own, child, element);
-        if (ts.isJsxElement(child)) readJsxRoutes(child.children, own ?? parent);
+      const obj = valueOf(item);
+      if (!ts.isObjectLiteralExpression(obj)) continue;
+      let routePath: string | undefined;
+      let index = false;
+      let element: ts.Expression | undefined;
+      let children: ts.Expression | undefined;
+      for (const prop of obj.properties) {
+        // 省略記法（`{ path, children }`）は、名前の識別子をそのまま値の参照として読む。
+        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
+        const name = propertyName(prop.name);
+        const initializer = ts.isPropertyAssignment(prop) ? prop.initializer : (prop.name as ts.Identifier);
+        const value = valueOf(initializer);
+        if (name === "path" && ts.isStringLiteralLikeNode(value)) routePath = value.text;
+        else if (name === "index" && value.kind === ts.SyntaxKind.TrueKeyword) index = true;
+        else if (name === "element") element = excludeElement(initializer);
+        else if (name === "children") children = value;
       }
-    };
+      // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
+      const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
+      if (own !== undefined) addRoute(own, obj, element);
+      if (children) readObjectRoutes(children, own ?? parent, inside);
+    }
+  };
 
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node)) {
-        const name = calleeName(node.expression);
-        const first = node.arguments[0] ? stripParens(node.arguments[0]) : undefined;
-        if (name && ROUTER_FACTORIES.has(name) && first && ts.isArrayLiteralExpression(first)) readObjectRoutes(first, "");
-      } else if (ts.isJsxElement(node) && tagText(node.openingElement.tagName) === "Routes") {
-        readJsxRoutes(node.children, "");
+  // JSX の書き方：<Routes> の中の <Route>。
+  const attr = (e: ts.JsxElement | ts.JsxSelfClosingElement, name: string): ts.JsxAttribute | undefined => {
+    const attrs = ts.isJsxElement(e) ? e.openingElement.attributes : e.attributes;
+    for (const a of attrs.properties) {
+      if (ts.isJsxAttribute(a) && ts.isIdentifier(a.name) && a.name.text === name) return a;
+    }
+    return undefined;
+  };
+  const readJsxRoutes = (children: ts.NodeArray<ts.JsxChild>, parent: string): void => {
+    for (const child of children) {
+      if (!ts.isJsxElement(child) && !ts.isJsxSelfClosingElement(child)) continue;
+      if (tagText(jsxTagName(child)) !== "Route") continue;
+      let routePath: string | undefined;
+      const pathAttr = attr(child, "path");
+      const init = pathAttr?.initializer;
+      if (init && ts.isStringLiteral(init)) routePath = init.text;
+      else if (init && ts.isJsxExpression(init) && init.expression) {
+        const value = valueOf(init.expression);
+        if (ts.isStringLiteralLikeNode(value)) routePath = value.text;
       }
-      node.forEachChild(visit);
-    };
-    sf.forEachChild(visit);
-  }
+      const indexAttr = attr(child, "index");
+      const index =
+        indexAttr !== undefined &&
+        (indexAttr.initializer === undefined ||
+          (ts.isJsxExpression(indexAttr.initializer) && indexAttr.initializer.expression?.kind === ts.SyntaxKind.TrueKeyword));
+      const elInit = attr(child, "element")?.initializer;
+      const element = elInit && ts.isJsxExpression(elInit) && elInit.expression ? excludeElement(elInit.expression) : undefined;
+      // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
+      const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
+      if (own !== undefined) addRoute(own, child, element);
+      if (ts.isJsxElement(child)) readJsxRoutes(child.children, own ?? parent);
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const name = calleeName(node.expression);
+      const first = node.arguments[0];
+      if (name && ROUTER_FACTORIES.has(name) && first) readObjectRoutes(first, "");
+    } else if (ts.isJsxElement(node) && tagText(node.openingElement.tagName) === "Routes") {
+      readJsxRoutes(node.children, "");
+    }
+    node.forEachChild(visit);
+  };
+  for (const { sourceFile } of ctx.sourceFiles) sourceFile.forEachChild(visit);
 
   routes.sort((a, b) => compareStrings(a.path, b.path) || compareStrings(a.relativePath, b.relativePath) || a.line - b.line);
   return { routes, excludedNodeKeys };
