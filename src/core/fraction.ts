@@ -77,6 +77,12 @@ export class Fraction {
     return this.num === o.num && this.den === o.den;
   }
 
+  /** 小さければ負、同じなら 0、大きければ正。 */
+  compare(o: Fraction): number {
+    const d = this.num * o.den - o.num * this.den;
+    return d < 0n ? -1 : d > 0n ? 1 : 0;
+  }
+
   /** `分子/分母`、整数なら分子だけ（例：`10/3`・`5`）。 */
   toString(): string {
     return this.den === 1n ? this.num.toString() : `${this.num}/${this.den}`;

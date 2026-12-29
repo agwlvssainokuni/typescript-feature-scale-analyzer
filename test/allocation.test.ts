@@ -17,7 +17,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { allocate, reconcile } from "../src/allocation/allocate.ts";
 import type { AllocationInput } from "../src/allocation/allocate.ts";
-import { Fraction } from "../src/core/fraction.ts";
+import { Fraction, addTriple } from "../src/core/fraction.ts";
 import type { FractionTriple } from "../src/core/fraction.ts";
 import { displayValue } from "../src/core/display.ts";
 
@@ -77,6 +77,8 @@ test("単位の外の行は単位の行の比率で分ける（Java 版 11.6 の
   assert.deepEqual(s(x!.allocated), ["1", "1", "0"]);
   // UNREACHED：calc.ts の 56/5・3/2・2。単位のない only.ts の 2・0・1 は、到達の有無を決められないので NO_UNIT に分ける
   assert.deepEqual(s(result.buckets.UNREACHED), ["56/5", "3/2", "2"]);
+  // 一覧に出すのは未到達の行があるファイルだけ（単位のない only.ts と、解析できない bad.ts は入らない）
+  assert.deepEqual(result.unreachedFiles.map((f) => [f.relativePath, s(f.unreached), f.fileCode, f.unreachedUnits, f.unitCount]), [["src/calc.ts", ["56/5", "3/2", "2"], 16, ["Calc.legacySum"], 2]]);
   assert.deepEqual(s(result.buckets.NO_UNIT), ["2", "0", "1"]);
   assert.deepEqual(s(result.buckets.UNATTRIBUTED), ["0", "1", "0"]);
   assert.deepEqual(s(result.buckets.UNPARSED), ["5", "2", "1"]);
@@ -102,6 +104,21 @@ test("単位なしの枠に入るのは、単位が 1 つもないファイル�
   assert.deepEqual(s(result.buckets.UNREACHED), ["5", "1", "0"]);
   assert.deepEqual(s(result.buckets.UNATTRIBUTED), ["0", "1", "0"]);
   assert.equal(reconcile(result).status, "OK");
+});
+
+test("未到達のファイルは未到達の code の多い順（同じなら comment・blank・相対パスの順）に並び、合計は未到達の枠と一致する", () => {
+  const file = (name: string, code: number, comment: number) => ({ relativePath: name, parseStatus: "PARSED" as const, totals: c(code, comment, 0), outside: c(0, 0, 0), unattributed: c(0, 0, 0) });
+  const unit = (file: string, name: string, code: number, comment = 0) => ({ signature: `${file}#${name}`, relativePath: file, inUnit: c(code, comment, 0) });
+  const result = allocate({
+    featureIds: ["A"],
+    files: [file("a.ts", 9, 0), file("b.ts", 10, 0), file("c.ts", 9, 1), file("d.ts", 9, 0), file("used.ts", 50, 0), file("e.ts", 100, 0)],
+    units: [unit("a.ts", "f", 9), unit("b.ts", "g", 4), unit("b.ts", "f", 6), unit("c.ts", "f", 9, 1), unit("d.ts", "f", 9), unit("used.ts", "f", 50), unit("e.ts", "dead", 2), unit("e.ts", "live", 98)],
+    featuresByUnit: reachMap({ "used.ts#f": ["A"], "e.ts#live": ["A"] }),
+    reachedCountByFeature: new Map([["A", 2]]),
+  });
+  assert.deepEqual(result.unreachedFiles.map((f) => f.relativePath), ["b.ts", "c.ts", "a.ts", "d.ts", "e.ts"]);
+  assert.deepEqual(result.unreachedFiles.map((f) => f.unreachedUnits), [["f", "g"], ["f"], ["f"], ["f"], ["dead"]]);
+  assert.deepEqual(s(result.unreachedFiles.map((f) => f.unreached).reduce(addTriple)), s(result.buckets.UNREACHED));
 });
 
 test("按分の結果から 1 行を落とすと NG（FR6.4）", () => {

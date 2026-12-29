@@ -139,6 +139,23 @@ test("フィクスチャで終了コード 0・総量の整合 OK・report.md �
   }
 });
 
+test("report.md に未到達のファイルを並べ、一部だけ未到達のファイルは到達しない単位の名前を示す", () => {
+  const listOf = (r: Run): string => fs.readFileSync(path.join(runDirOf(r), "report.md"), "utf8").split("### 未到達のファイル\n\n")[1]!.split("\n## 4. ")[0]!;
+  const r = run(analyzeArgs);
+  const none = run(analyzeArgs, { postAllocate: (a) => ({ ...a, unreachedFiles: [] }) });
+  try {
+    const list = listOf(r);
+    assert.match(list, /^未到達の行があるファイルは \d+ 件です（うち \d+ 件は、どの単位にも到達していません）。/);
+    assert.match(list, /\n\| ファイル \| 未到達の code \| 未到達の comment \| 未到達の blank \| ファイルの code \| 到達しない単位 \|\n/);
+    assert.match(list, /\n\| src\/lib\/legacy\.ts \|( [\d.]+ \|){3} \d+ \| すべて（\d+ 件） \|/);
+    assert.match(list, /\n\| src\/lib\/format\.ts \| 3\.33 \| 1\.33 \| 1\.33 \| 10 \| 3 件のうち 1 件：compareName \|/);
+    assert.equal(listOf(none), "未到達の行があるファイルはありません。\n");
+  } finally {
+    cleanup(r);
+    cleanup(none);
+  }
+});
+
 test("同じフィクスチャの 2 回の実行で、実行 ID と時刻の行を除いて同じ（NFR1）", () => {
   const a = run(analyzeArgs);
   const b = run(analyzeArgs, {

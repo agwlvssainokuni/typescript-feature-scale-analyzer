@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { Fraction, addTriple, zeroTriple } from "../core/fraction.ts";
+import { Fraction, addTriple, isZeroTriple, zeroTriple } from "../core/fraction.ts";
 import type { FractionTriple } from "../core/fraction.ts";
 import { roundHalfUpHundredths } from "../core/display.ts";
 import { InternalError } from "../core/errors.ts";
@@ -55,10 +55,25 @@ export interface FeatureTotals {
   reachedUnitCount: number;
 }
 
+/** 未到達の行があるファイル。 */
+export interface UnreachedFile {
+  relativePath: string;
+  /** このファイルから未到達の枠に入った行。 */
+  unreached: FractionTriple;
+  /** ファイル全体の code の行数。 */
+  fileCode: number;
+  /** どの機能も到達しない単位の名前（辞書順）。 */
+  unreachedUnits: string[];
+  /** ファイルの単位の数。 */
+  unitCount: number;
+}
+
 export interface AllocationResult {
   /** featureId の辞書順。 */
   features: FeatureTotals[];
   buckets: Record<Bucket, FractionTriple>;
+  /** 未到達の code の多い順（同じなら comment・blank の多い順、相対パスの順）。unreached の合計は未到達の枠と一致する。 */
+  unreachedFiles: UnreachedFile[];
   grandTotals: LineCounts;
 }
 
@@ -119,6 +134,7 @@ export function allocate(input: AllocationInput): AllocationResult {
     list.push(u);
   }
 
+  const unreachedFiles: UnreachedFile[] = [];
   const files = [...input.files].sort((a, b) => compareStrings(a.relativePath, b.relativePath));
   for (const file of files) {
     for (const k of LINE_KEYS) grandTotals[k] += file.totals[k];
@@ -134,6 +150,8 @@ export function allocate(input: AllocationInput): AllocationResult {
       continue;
     }
 
+    let unreached = zeroTriple();
+    const unreachedUnits: string[] = [];
     // 単位の行。行き先ごとの合計 S_k を単位の外の比率の元として覚える（鍵は "F:<featureId>" か "B:UNREACHED"）。
     const s = new Map<string, FractionTriple>();
     const addS = (k: string, t: FractionTriple): void => {
@@ -145,7 +163,8 @@ export function allocate(input: AllocationInput): AllocationResult {
       const inUnit = tripleOf(u.inUnit);
       const reached = [...(input.featuresByUnit.get(u.signature) ?? [])].sort(compareStrings);
       if (reached.length === 0) {
-        buckets.UNREACHED = addTriple(buckets.UNREACHED, inUnit);
+        unreached = addTriple(unreached, inUnit);
+        unreachedUnits.push(u.signature.slice(u.relativePath.length + 1));
         addS("B:UNREACHED", inUnit);
         continue;
       }
@@ -162,7 +181,7 @@ export function allocate(input: AllocationInput): AllocationResult {
       if (n === 0) continue;
       const base: LineKey | undefined = m[key] > 0 ? key : m.code > 0 ? "code" : undefined;
       if (base === undefined) {
-        buckets.UNREACHED = addTriple(buckets.UNREACHED, single(key, Fraction.of(n)));
+        unreached = addTriple(unreached, single(key, Fraction.of(n)));
         continue;
       }
       const mb = Fraction.of(m[base]);
@@ -170,11 +189,15 @@ export function allocate(input: AllocationInput): AllocationResult {
         const skb = sk[base];
         if (skb.isZero()) continue;
         const part = single(key, Fraction.of(n).mul(skb).div(mb));
-        if (target === "B:UNREACHED") buckets.UNREACHED = addTriple(buckets.UNREACHED, part);
+        if (target === "B:UNREACHED") unreached = addTriple(unreached, part);
         else toFeature(target.slice(2), part, "ALLOCATED");
       }
     }
+    buckets.UNREACHED = addTriple(buckets.UNREACHED, unreached);
+    if (!isZeroTriple(unreached)) unreachedFiles.push({ relativePath: file.relativePath, unreached, fileCode: file.totals.code, unreachedUnits, unitCount: units.length });
   }
+  // files は相対パスの順なので、行の数がすべて同じものは相対パスの順のまま残る（安定な並べ替え）。
+  unreachedFiles.sort(({ unreached: a }, { unreached: b }) => b.code.compare(a.code) || b.comment.compare(a.comment) || b.blank.compare(a.blank));
 
   for (const f of features.values()) {
     const sum = addTriple(addTriple(f.direct, f.allocated), f.implicit);
@@ -182,7 +205,7 @@ export function allocate(input: AllocationInput): AllocationResult {
       if (!sum[k].equals(f.total[k])) throw new InternalError(`breakdown mismatch: ${f.featureId}`);
     }
   }
-  return { features: featureIds.map((id) => features.get(id)!), buckets, grandTotals };
+  return { features: featureIds.map((id) => features.get(id)!), buckets, unreachedFiles, grandTotals };
 }
 
 export interface TargetSum {

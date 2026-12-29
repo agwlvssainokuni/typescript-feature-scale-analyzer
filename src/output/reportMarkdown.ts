@@ -178,7 +178,20 @@ export function renderReport(m: ReportModel): string {
     const t: FractionTriple = m.allocation.buckets[b];
     push(row([BUCKET_LABEL[b], displayValue(t.code), displayValue(t.comment), displayValue(t.blank), t.code.toString(), t.comment.toString(), t.blank.toString()]));
   }
-  push("");
+  push("", "### 未到達のファイル", "");
+  const { unreachedFiles } = m.allocation;
+  if (unreachedFiles.length === 0) {
+    push("未到達の行があるファイルはありません。", "");
+  } else {
+    const whole = unreachedFiles.filter((f) => f.unreachedUnits.length === f.unitCount).length;
+    push(`未到達の行があるファイルは ${unreachedFiles.length} 件です（うち ${whole} 件は、どの単位にも到達していません）。未到達の code が多い順に並べています。使っていないコードのほか、どの機能の画面からも呼ばないアプリの枠（入口や共通のレイアウトなど）、機能への割り当て漏れや呼び出し先を決められなかったところ（どちらも「4. 要確認」）の先も、未到達になります。`, "");
+    push(...header(["ファイル", "未到達の code", "未到達の comment", "未到達の blank", "ファイルの code", "到達しない単位"], ["l", "r", "r", "r", "r", "l"]));
+    for (const f of unreachedFiles) {
+      const units = f.unreachedUnits.length === f.unitCount ? `すべて（${f.unitCount} 件）` : `${f.unitCount} 件のうち ${f.unreachedUnits.length} 件：${f.unreachedUnits.join("、")}`;
+      push(row([tableCell(f.relativePath), displayValue(f.unreached.code), displayValue(f.unreached.comment), displayValue(f.unreached.blank), f.fileCode, tableCell(units)]));
+    }
+    push("");
+  }
 
   // 4. 要確認
   push("## 4. 要確認", "");
