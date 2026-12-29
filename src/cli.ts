@@ -156,6 +156,7 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
     // 入力の確かめ：引数 → エントリポイント定義 → 対象ルート。すべて通るまで出力先には何も作らない。
     const definition = loadEntrypoints(path.resolve(env.cwd, entrypoints), entrypoints);
     const scanned = scanProject(path.resolve(env.cwd, projectRoot), excludes);
+    for (const w of scanned.configWarnings) env.stderr(`警告：${sanitize(w)}。\n`);
     // どのファイルにも当たらないパターンは、綴りの誤りの疑いとして警告し、続ける（BR2.4）。
     for (const m of scanned.excludeMatches) {
       if (m.matchedFileCount === 0) env.stderr(`警告：${unmatchedWarning(m.pattern)}。\n`);
@@ -231,6 +232,8 @@ export function main(argv: readonly string[], env: CliEnvironment = defaultEnvir
       warnings: reach.warnings,
       externalCallCount: graph.externalCallCount,
       excludes: scanned.excludeMatches,
+      referencedConfigs: scanned.referencedConfigs,
+      configWarnings: scanned.configWarnings,
     });
     // 未解決の全件は reconciliation.json より前に書く（BR2.3）。書けなければ内部エラーにし、reconciliation.json は書かない。
     writeUnresolvedJson(runDir.path, graph.unresolved);

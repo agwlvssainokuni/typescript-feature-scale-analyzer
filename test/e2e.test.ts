@@ -263,6 +263,33 @@ test("units の一致しないシグネチャは標準エラーと report.md の
   }
 });
 
+test("references だけの tsconfig.json でも、対象を直接書いたときと同じ結果になり、読んだ設定を算出方法に書く", () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "fsa-"));
+  fs.cpSync(FIXTURE, project, { recursive: true });
+  fs.renameSync(path.join(project, "tsconfig.json"), path.join(project, "tsconfig.app.json"));
+  fs.writeFileSync(path.join(project, "tsconfig.json"), JSON.stringify({ files: [], references: [{ path: "./tsconfig.app.json" }] }));
+  const base = run(analyzeArgs);
+  const r = run((outDir) => ["analyze", "--project-root", project, "--entrypoints", ENTRYPOINTS, "--output-dir", outDir]);
+  try {
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stderr, "");
+    const results = (x: Run): unknown[] =>
+      ["reconciliation.json", "unresolved.json"].map((f) => {
+        const json = JSON.parse(fs.readFileSync(path.join(runDirOf(x), "result", f), "utf8"));
+        delete json.runId;
+        return json;
+      });
+    assert.deepEqual(results(r), results(base));
+    const report = (x: Run): string => fs.readFileSync(path.join(runDirOf(x), "report.md"), "utf8");
+    assert.match(report(r), /\n- 設定のファイル：.*`tsconfig\.app\.json` のものを使いました。.*\n {2}- `tsconfig\.app\.json`：12 件\n/);
+    assert.doesNotMatch(report(base), /設定のファイル：/);
+  } finally {
+    cleanup(base);
+    cleanup(r);
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
 /** reconciliation.json の全体総量。 */
 function grandTotalsOf(r: Run): Record<"code" | "comment" | "blank", number> {
   const rec = JSON.parse(fs.readFileSync(path.join(runDirOf(r), "result", "reconciliation.json"), "utf8")) as {

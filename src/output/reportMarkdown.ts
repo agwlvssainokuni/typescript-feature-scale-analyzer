@@ -25,6 +25,7 @@ import type { EntryPointWarning } from "../reach/reach.ts";
 import { formatStartedAt, writeNewFile } from "./runDirectory.ts";
 import { unmatchedWarning } from "../scan/exclude.ts";
 import type { ExcludeMatch } from "../scan/exclude.ts";
+import type { ReferencedConfig } from "../scan/project.ts";
 
 export const TOOL_VERSION = "0.1.0";
 export const MAX_UNRESOLVED_PER_REASON = 50;
@@ -45,6 +46,9 @@ export interface ReportModel {
   externalCallCount: number;
   /** --exclude のパターンと当たったファイルの数（書いた順）。指定がなければ空（BR2.6）。 */
   excludes?: readonly ExcludeMatch[];
+  /** tsconfig.json の references をたどって読んだ設定（先頭がコンパイラの設定に使ったもの）。たどらなければ空か省略。 */
+  referencedConfigs?: readonly ReferencedConfig[];
+  configWarnings?: readonly string[];
 }
 
 const BUCKET_LABEL: Record<Bucket, string> = {
@@ -238,6 +242,15 @@ export function renderReport(m: ReportModel): string {
     `- 按分の方式：${ALLOCATION_MODE}。単位の行は到達した機能の数で等分し、単位の外の行はそのファイルの単位の行が各行き先に入った比率で、行の種類ごとに分けます。値は正確な分数で計算し、表示のときだけ小数第 2 位で四捨五入（HALF_UP）します。`,
     `- 外部の呼び出し（対象のファイルの外の宣言・単位でないもの）：${m.externalCallCount} 件（到達にも未解決にも使いません）`,
   );
+  // references をたどったときだけ書く（tsconfig.json に対象があるときは、前の版と同じ出力にする）。
+  const [mainConfig] = m.referencedConfigs ?? [];
+  if (mainConfig) {
+    push(
+      `- 設定のファイル：tsconfig.json に対象のファイルがないので、references の先を読みました。コンパイラの設定は、対象のファイルが最も多い ${codeSpan(sanitize(mainConfig.relativePath))} のものを使いました。設定ごとの対象のファイルの数（除外の前）は次のとおりです。`,
+    );
+    for (const c of m.referencedConfigs ?? []) push(`  - ${codeSpan(sanitize(c.relativePath))}：${c.targetFileCount} 件`);
+    for (const w of m.configWarnings ?? []) push(`  - 警告：${sanitize(w)}`);
+  }
   // 除外のパターン（BR2.6）。書いた順に、当たったファイルの数と、当たらないパターンの警告（BR2.4）を並べる。
   const excludes = m.excludes ?? [];
   if (excludes.length === 0) {

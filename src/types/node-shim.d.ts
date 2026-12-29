@@ -78,6 +78,8 @@ declare module "node:fs" {
   function mkdtempSync(prefix: string): string;
   function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   function realpathSync(path: string): string;
+  function cpSync(source: string, destination: string, options?: { recursive?: boolean }): void;
+  function renameSync(oldPath: string, newPath: string): void;
   const _default: {
     readFileSync: typeof readFileSync;
     writeFileSync: typeof writeFileSync;
@@ -89,6 +91,8 @@ declare module "node:fs" {
     mkdtempSync: typeof mkdtempSync;
     rmSync: typeof rmSync;
     realpathSync: typeof realpathSync;
+    cpSync: typeof cpSync;
+    renameSync: typeof renameSync;
   };
   export default _default;
   export {
@@ -102,6 +106,8 @@ declare module "node:fs" {
     mkdtempSync,
     rmSync,
     realpathSync,
+    cpSync,
+    renameSync,
   };
 }
 
