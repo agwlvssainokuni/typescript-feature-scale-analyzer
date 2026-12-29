@@ -1,0 +1,75 @@
+# mastermeister6 の frontend のエントリポイント定義。
+#
+# - 解析の対象ルート：<mastermeister6>/frontend（fsa analyze の --project-root）。units の相対パスはここからの相対。
+# - 出どころ：src/app/routes.tsx のルート定義（画面 22 件）。ルートの element の画面の関数を units に書く。
+# - routes を書かない理由：createBrowserRouter(routes) に配列を変数で渡していて、ツールはルートの配列を読み取れない。
+# - 画面の枠（Shell・AdminOnly・SignedIn）と、どの機能のものでもない NotFoundPage・CrashPage は起点にしない（未到達に入る）。
+schemaVersion: "1.0"
+features:
+  - featureId: auth
+    description: 認証（ログイン・ログアウト）
+    units:
+      - src/pages/LoginPage.tsx#LoginPage
+      - src/pages/LogoutPage.tsx#LogoutPage
+  - featureId: registration
+    description: 利用者の登録
+    units:
+      - src/pages/RegisterPage.tsx#RegisterPage
+  - featureId: passwordreset
+    description: パスワードの再設定（申し込み・再設定）
+    units:
+      - src/pages/ResetPages.tsx#ResetRequestPage
+      - src/pages/ResetPages.tsx#ResetPasswordPage
+  - featureId: home
+    description: ホーム
+    units:
+      - src/pages/HomePage.tsx#HomePage
+  - featureId: preferences
+    description: 個人の設定・パスワードの変更
+    units:
+      - src/pages/me/PreferencesPage.tsx#PreferencesPage
+      - src/pages/me/PasswordPage.tsx#PasswordPage
+  - featureId: tables
+    description: 業務データ（テーブルの一覧・レコード・構造）
+    units:
+      - src/pages/data/TablesPage.tsx#TablesPage
+      - src/pages/data/records/RecordsPage.tsx#RecordsPage
+      - src/pages/data/StructurePage.tsx#StructurePage
+  - featureId: query
+    description: クエリ（作成と実行・保存したクエリ・履歴）
+    units:
+      - src/pages/query/QueryPage.tsx#QueryPage
+      - src/pages/query/SavedQueriesPage.tsx#SavedQueriesPage
+      - src/pages/query/HistoryPage.tsx#HistoryPage
+  - featureId: useradmin
+    description: 利用者の管理
+    units:
+      - src/pages/admin/UsersPage.tsx#UsersPage
+  - featureId: invitation
+    description: 招待の管理
+    units:
+      - src/pages/admin/InvitationsPage.tsx#InvitationsPage
+  - featureId: groupadmin
+    description: グループの管理
+    units:
+      - src/pages/admin/GroupsPage.tsx#GroupsPage
+  - featureId: connection
+    description: 接続の管理
+    units:
+      - src/pages/admin/ConnectionsPage.tsx#ConnectionsPage
+  - featureId: customization
+    description: カスタマイズの管理
+    units:
+      - src/pages/admin/CustomizationPage.tsx#CustomizationPage
+  - featureId: permission
+    description: 権限の管理
+    units:
+      - src/pages/admin/PermissionsPage.tsx#PermissionsPage
+  - featureId: audit
+    description: 監査ログ
+    units:
+      - src/pages/admin/AuditPage.tsx#AuditPage
+  - featureId: appearance
+    description: 外観の管理
+    units:
+      - src/pages/admin/AppearancePage.tsx#AppearancePage
