@@ -24,6 +24,7 @@ import { measureFile } from "../src/measure/units.ts";
 import { buildCallGraph, createAnalysisContext } from "../src/graph/callGraph.ts";
 import { closeCompilerApi, openProgram } from "../src/compiler/compiler.ts";
 import { joinRoutePath, normalizeRoutePath, readRoutes } from "../src/graph/routes.ts";
+import { parseExcludePatterns } from "../src/scan/exclude.ts";
 import { computeReach, describeWarning } from "../src/reach/reach.ts";
 
 const TSCONFIG = JSON.stringify({
@@ -31,7 +32,7 @@ const TSCONFIG = JSON.stringify({
   include: ["src"],
 });
 
-function analyze(files: Record<string, string>) {
+function analyze(files: Record<string, string>, excludes: string[] = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fsa-"));
   try {
     for (const [rel, content] of Object.entries({ "tsconfig.json": TSCONFIG, ...files })) {
@@ -39,7 +40,7 @@ function analyze(files: Record<string, string>) {
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, content);
     }
-    const scanned = scanProject(dir);
+    const scanned = scanProject(dir, parseExcludePatterns(excludes));
     const measurements = scanned.files.map((f) => measureFile(f.relativePath, readSource(f.absolutePath)));
     const ctx = createAnalysisContext(scanned, measurements);
     const routes = readRoutes(ctx);
@@ -543,9 +544,9 @@ test("入れ子の <Routes> のパスを、描く側のルート（末尾が *�
     [
       ["/login", "Login"],
       ["/mock", "Home"],
-      ["/mock/*", ""],
+      ["/mock/*", "Mocks"],
       ["/mock/login", "MockLogin"],
-      ["/org/:id/admin/*", ""],
+      ["/org/:id/admin/*", "Admin"],
       ["/org/:id/admin/users", "Users"],
       ["/org/:id/admin/users/*", "UserRoutes"],
       ["/org/:id/admin/users/detail", "UserDetail"],
@@ -599,4 +600,116 @@ test("入れ子の <Routes> を 2 か所から描けば両方のパスになり�
       ["/loop/*", "Loop"],
     ],
   );
+});
+
+test("lazy で読む画面を起点にし、画面の中で描く lazy の部品もたどる：既定のエクスポートと、then・分割代入・await で選ぶ書き方", () => {
+  const { routes, graph } = analyze({
+    "src/guards.tsx": "export function ProtectedRoute(props: { children?: unknown; component?: unknown }) { return <>{props.children as never}</>; }\n",
+    "src/Default.tsx": 'const lazyEditor = 1;\nexport default function DefaultPage() { return lazyEditor; }\n',
+    "src/Alias.tsx": "function AliasPage() { return null; }\nexport default AliasPage;\n",
+    "src/named.tsx": ["Then", "Destructured", "Awaited", "Editor", "Viewer", "Prop"].map((n) => `export function ${n}() { return null; }`).join("\n"),
+    "src/lazies.tsx": [
+      'import { lazy } from "react";',
+      'export const Viewer = lazy(() => import("./named").then((m) => ({ default: m.Viewer })));',
+      'export const pages = { Prop: lazy(() => import("./named").then((m) => ({ default: m.Prop }))) };',
+    ].join("\n"),
+    "src/App.tsx": [
+      'import React, { Suspense } from "react";',
+      'import { Routes, Route } from "react-router";',
+      'import { ProtectedRoute } from "./guards";',
+      'import { Viewer, pages } from "./lazies";',
+      'const DefaultPage = React.lazy(() => import("./Default"));',
+      // lazy を包んだ自前の関数でも、import() を渡していれば同じ
+      'const AliasPage = lazyWithRetry(() => import("./Alias"));',
+      'const Then = React.lazy(() => import("./named").then((m) => ({ default: m.Then })));',
+      'const Destructured = React.lazy(() => import("./named").then(({ Destructured: Page }) => ({ default: Page })));',
+      'const Awaited = React.lazy(async () => { const m = await import("./named"); return { default: m.Awaited }; });',
+      'const Editor = React.lazy(() => import("./named").then((m) => ({ default: m.Editor })));',
+      "declare function lazyWithRetry(load: () => Promise<unknown>): any;",
+      "export function Home() { return <Suspense><Editor /></Suspense>; }",
+      "export function App() {",
+      "  return (",
+      "    <Routes>",
+      '      <Route path="/default" element={<Suspense fallback={null}><DefaultPage /></Suspense>} />',
+      '      <Route path="/alias" element={<AliasPage />} />',
+      '      <Route path="/then" element={<ProtectedRoute><Then /></ProtectedRoute>} />',
+      '      <Route path="/destructured" element={<Destructured />} />',
+      '      <Route path="/awaited" element={<Awaited />} />',
+      '      <Route path="/viewer" element={<ProtectedRoute component={Viewer} />} />',
+      '      <Route path="/prop" element={<pages.Prop />} />',
+      '      <Route path="/home" element={<Home />} />',
+      "    </Routes>",
+      "  );",
+      "}",
+    ].join("\n"),
+  });
+  assert.deepEqual(
+    Object.fromEntries(routes.routes.map((r) => [r.path, r.elementUnits.map((u) => u.name)])),
+    {
+      "/alias": ["AliasPage"],
+      "/awaited": ["Awaited"],
+      "/default": ["DefaultPage"],
+      "/destructured": ["Destructured"],
+      "/home": ["Home"],
+      "/prop": ["Prop"],
+      "/then": ["ProtectedRoute", "Then"],
+      "/viewer": ["ProtectedRoute", "Viewer"],
+    },
+  );
+  assert.deepEqual(routes.routes.flatMap((r) => r.elementNonUnitTags), []);
+  const reach = computeReach([{ featureId: "HOME", description: undefined, routes: [{ path: "/home", line: 1 }] }], routes.routes, graph.callSites);
+  assert.deepEqual(reach.reaches.map((r) => [r.signature, r.distance]), [["src/App.tsx#Home", 0], ["src/named.tsx#Editor", 1]]);
+  assert.deepEqual(graph.unresolved.filter((u) => u.callerSignature === "src/App.tsx#Home"), []);
+});
+
+test("ルートの lazy（モジュールの Component を描く）を読み、中の <Routes> もつなぐ。読めない lazy は推測せず警告にする", () => {
+  const { routes, graph } = analyze({
+    "src/Users.tsx": "export function Component() { return null; }\n",
+    "src/named.tsx": "export function Groups() { return null; }\nexport function Roles() { return null; }\nexport function Audit() { return null; }\n",
+    "src/Admin.tsx": [
+      'import { Routes, Route } from "react-router";',
+      'import { Audit } from "./named";',
+      'export function Admin() { return <Routes><Route path="audit" element={<Audit />} /></Routes>; }',
+    ].join("\n"),
+    "src/router.tsx": [
+      'import { createBrowserRouter, Routes, Route } from "react-router";',
+      "declare function load(): Promise<any>;",
+      "export const router = createBrowserRouter([",
+      '  { path: "/users", lazy: () => import("./Users") },',
+      '  { path: "/groups", lazy: () => import("./named").then((m) => ({ Component: m.Groups })) },',
+      '  { path: "/admin/*", lazy: async () => ({ Component: (await import("./Admin")).Admin }) },',
+      '  { path: "/unknown", lazy: () => load() },',
+      "]);",
+      'export function App() { return <Routes><Route path="/roles" lazy={async () => { const { Roles: Component } = await import("./named"); return { Component }; }} /></Routes>; }',
+    ].join("\n"),
+  });
+  assert.deepEqual(
+    routes.routes.map((r) => [r.path, r.elementUnits.map((u) => u.signature).join()]),
+    [
+      ["/admin/*", "src/Admin.tsx#Admin"],
+      ["/admin/audit", "src/named.tsx#Audit"],
+      ["/groups", "src/named.tsx#Groups"],
+      ["/roles", "src/named.tsx#Roles"],
+      ["/unknown", ""],
+      ["/users", "src/Users.tsx#Component"],
+    ],
+  );
+  const { warnings } = computeReach([{ featureId: "F", description: undefined, routes: [{ path: "/unknown", line: 1 }] }], routes.routes, graph.callSites);
+  assert.deepEqual(warnings, [{ featureId: "F", path: "/unknown", reason: "ELEMENT_NOT_UNIT" }]);
+});
+
+test("lazy で読む画面が除外したファイルにあれば、直に取り込んだ画面と同じく、除外したファイルとして覚える（BR2.5）", () => {
+  const { routes } = analyze(
+    {
+      "src/pages/A.tsx": "export default function A() { return null; }\nexport function Component() { return null; }\n",
+      "src/router.tsx": [
+        'import { lazy } from "react";',
+        'import { createBrowserRouter } from "react-router";',
+        'const A = lazy(() => import("./pages/A"));',
+        'export const router = createBrowserRouter([{ path: "/a", element: <A /> }, { path: "/b", lazy: () => import("./pages/A") }]);',
+      ].join("\n"),
+    },
+    ["src/pages/**"],
+  );
+  assert.deepEqual(routes.routes.map((r) => [r.path, r.elementUnits.length, r.elementExcludedFile]), [["/a", 0, "src/pages/A.tsx"], ["/b", 0, "src/pages/A.tsx"]]);
 });

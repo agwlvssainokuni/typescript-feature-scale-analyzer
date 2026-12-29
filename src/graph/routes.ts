@@ -30,9 +30,9 @@ export interface RouteEntry {
   line: number;
   /** element のいちばん外側の要素のタグの文（表示用）。 */
   elementTag: string | undefined;
-  /** element の式が使う単位（書いた順）。画面を包む部品（ProtectedRoute など）と中の画面の両方を含む。当たらなければ空。 */
+  /** element の式が使う単位（書いた順）と、lazy で読む部品の単位。画面を包む部品（ProtectedRoute など）と中の画面の両方を含む。当たらなければ空。 */
   elementUnits: Unit[];
-  /** element の要素のうち、対象のファイルに宣言があるのに単位に当たらない部品のタグの文（lazy で読む画面など）。 */
+  /** element の要素のうち、対象のファイルに宣言があるのに単位に当たらない部品のタグの文（別の関数で作った部品など）。 */
   elementNonUnitTags: string[];
   /** element の要素のタグの宣言が --exclude で外したファイルにあれば、その相対パス（起点の誤りに使う。BR2.5）。 */
   elementExcludedFile?: string;
@@ -51,6 +51,8 @@ interface WrittenRoute {
   path: string | undefined;
   at: ts.Node;
   element: ts.Expression | undefined;
+  /** ルートの lazy（`() => import("./Users")`）。 */
+  lazy: ts.Expression | undefined;
 }
 
 const ROUTER_FACTORIES = new Set(["createBrowserRouter", "createHashRouter", "createMemoryRouter"]);
@@ -151,7 +153,7 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     return e;
   };
 
-  const addRoute = (routePath: string, at: ts.Node, element: ts.Expression | undefined): void => {
+  const addRoute = (routePath: string, { at, element, lazy }: WrittenRoute): void => {
     const { relativePath, measurement } = fileOf.get(at.getSourceFile())!;
     const { lines } = measurement.profile;
     const sf = at.getSourceFile();
@@ -163,7 +165,10 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
       const tag = jsxTagName(element);
       elementTag = expressionText(tag, tag.getSourceFile());
     }
-    const { units, nonUnitTags, excludedFile } = readElement(element);
+    const { units, nonUnitTags, excludedFile: excludedElement } = readElement(element);
+    const loaded = lazy ? resolver.resolveRouteLazy(lazy) : {};
+    if (loaded.unit) units.push(loaded.unit);
+    const excludedFile = excludedElement ?? loaded.excludedFile;
     const entry: RouteEntry = { path: routePath, relativePath, line: lineOfPosition(lines, at.getStart(sf)), elementTag, elementUnits: units, elementNonUnitTags: nonUnitTags };
     if (excludedFile !== undefined) entry.elementExcludedFile = excludedFile;
     routes.push(entry);
@@ -256,6 +261,7 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
       let index = false;
       let element: ts.Expression | undefined;
       let children: ts.Expression | undefined;
+      let lazy: ts.Expression | undefined;
       for (const prop of obj.properties) {
         // 省略記法（`{ path, children }`）は、名前の識別子をそのまま値の参照として読む。
         if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
@@ -266,10 +272,11 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
         else if (name === "index" && value.kind === ts.SyntaxKind.TrueKeyword) index = true;
         else if (name === "element") element = excludeElement(initializer);
         else if (name === "children") children = value;
+        else if (name === "lazy") lazy = value;
       }
       // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
       const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
-      out.push({ path: own, at: obj, element });
+      out.push({ path: own, at: obj, element, lazy });
       if (children) readObjectRoutes(out, children, own ?? parent, inside);
     }
   };
@@ -310,9 +317,11 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
           (ts.isJsxExpression(indexAttr.initializer) && indexAttr.initializer.expression?.kind === ts.SyntaxKind.TrueKeyword));
       const elInit = attr(child, "element")?.initializer;
       const element = elInit && ts.isJsxExpression(elInit) && elInit.expression ? excludeElement(elInit.expression) : undefined;
+      const lazyInit = attr(child, "lazy")?.initializer;
+      const lazy = lazyInit && ts.isJsxExpression(lazyInit) && lazyInit.expression ? valueOf(lazyInit.expression) : undefined;
       // index のルートは親のパスを受け継ぐ。根（親が ""）でも "/" になるよう正規化する（指摘 R-01）。
       const own = index ? normalizeRoutePath(parent) : routePath !== undefined ? joinRoutePath(parent, routePath) : undefined;
-      out.push({ path: own, at: child, element });
+      out.push({ path: own, at: child, element, lazy });
       if (ts.isJsxElement(child)) readJsxRoutes(out, child.children, own ?? parent);
     }
   };
@@ -355,29 +364,17 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     return nodesByUnit.get(unit) ?? [];
   };
 
-  /** タグが `const Page = lazy(() => import("./Page"))` の Page なら、読み込む部品の単位（条件の中の lazy を含む）。 */
-  const lazyUnitOf = (tag: ts.JsxTagNameExpression): Unit | undefined => {
-    if (!ts.isIdentifier(tag)) return undefined;
-    const find = (n: ts.Node): Unit | undefined => {
-      if (ts.isCallExpression(n) && calleeName(n.expression) === "lazy") return resolver.resolveLazyImport(n);
-      return n.forEachChild(find);
-    };
-    const value = valueOf(tag);
-    return value === tag ? undefined : find(value);
-  };
-
-  /** element が描く部品をたどって見つかる <Routes>。 */
-  const nestedRoutesOf = (element: ts.Expression): Set<ts.Node> => {
+  /** ルートが描く部品をたどって見つかる <Routes>。 */
+  const nestedRoutesOf = ({ element, lazy }: WrittenRoute): Set<ts.Node> => {
     const found = new Set<ts.Node>();
     const units = new Set<Unit>();
     const use = (node: ts.Node): void => {
       if (isRoutesElement(node)) found.add(node);
-      const used = usedUnitsOf(node);
-      for (const u of used) units.add(u);
-      const lazy = used.length === 0 && isComponentTag(node) ? lazyUnitOf(node.tagName) : undefined;
-      if (lazy) units.add(lazy);
+      for (const u of usedUnitsOf(node)) units.add(u);
     };
-    walkElement(element, use);
+    if (element) walkElement(element, use);
+    const loaded = lazy && resolver.resolveRouteLazy(lazy).unit;
+    if (loaded) units.add(loaded);
     // 集合に足しながら回すので、部品が描く部品もたどる。
     for (const u of units) nodesOf(u).forEach(use);
     return found;
@@ -389,8 +386,8 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
   if (groups.size > 1) {
     for (const [group, written] of groups) {
       for (const r of written) {
-        if (!r.element || r.path === undefined || nestedBaseOf(r.path) === undefined) continue;
-        const found = [...nestedRoutesOf(r.element)].filter((g) => g !== group && groups.has(g));
+        if (r.path === undefined || nestedBaseOf(r.path) === undefined) continue;
+        const found = [...nestedRoutesOf(r)].filter((g) => g !== group && groups.has(g));
         nested.set(r, found);
         for (const g of found) inner.add(g);
       }
@@ -402,7 +399,7 @@ export function readRoutes(ctx: AnalysisContext): RouteTable {
     for (const r of groups.get(group)!) {
       if (r.path === undefined) continue;
       const full = joinRoutePath(base, r.path);
-      addRoute(full, r.at, r.element);
+      addRoute(full, r);
       // 互いを描くまとまりでは、読んでいる途中のものに戻らない。
       for (const g of nested.get(r) ?? []) if (g !== group && !outer.includes(g)) place(g, nestedBaseOf(full)!, [...outer, group]);
     }

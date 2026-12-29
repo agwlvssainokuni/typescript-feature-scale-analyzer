@@ -217,6 +217,15 @@ function rootIdentifier(e: ts.Expression): ts.Identifier | undefined {
   return ts.isIdentifier(x) ? x : undefined;
 }
 
+/** 式の値を作る呼び出しに渡した、import() を呼ぶ関数（`lazy(() => import("./x"))` の引数）。条件のどちらの側も見る。 */
+function loadersIn(expression: ts.Expression): ts.Node[] {
+  const e = stripParens(expression);
+  if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse].flatMap(loadersIn);
+  if (ts.isBinaryExpression(e)) return [e.left, e.right].flatMap(loadersIn);
+  if (ts.isCallExpression(e)) return e.arguments.flatMap((a) => (ts.isArrowFunction(a) || ts.isFunctionExpression(a) ? [a] : loadersIn(a)));
+  return [];
+}
+
 export class Resolver {
   private readonly ctx: AnalysisContext;
   /** 値の流れと継承の索引。ないとき（ルートの読み取り）は実装へ広げない。 */
@@ -225,6 +234,7 @@ export class Resolver {
   private unitsByFile: Map<string, Unit[]> | undefined;
   private readonly inlineFunctions = new Map<ts.Node, InlineFunction>();
   private readonly references: ModuleReferences;
+  private readonly lazyByDeclaration = new Map<ts.Declaration, readonly ts.Declaration[]>();
   private readonly passingsByValue = new Map<FlowValue, readonly Passing[] | undefined>();
 
   constructor(ctx: AnalysisContext, flow?: FlowIndex) {
@@ -310,6 +320,9 @@ export class Resolver {
       const symbol = this.symbolAt(nameNode);
       const decls = ts.declarationsOf(symbol);
       const byDecl = decls.length > 0 ? this.fromDeclarations(decls, mode) : undefined;
+      // lazy で読む部品のタグは、読み込む先の部品とする。
+      const lazy = mode === "JSX" && byDecl?.kind !== "UNIT" ? this.lazyDeclarations(decls) : [];
+      if (lazy.length > 0) return this.fromDeclarations(lazy, mode);
       // 実装へ広げる（BR1.1）：宣言が単位に当たるかの判定の後、型が any かの判定の前に置く。
       // 受け口の宣言があれば、値の型が any でも値の流れで集める。本体のある親のメソッドは、上書きする子があれば広げる。
       if (this.flow && decls.length > 0) {
@@ -582,41 +595,82 @@ export class Resolver {
     try {
       if (ts.isJsxNamespacedName(callee as ts.Node)) return undefined;
       const e = stripParens(callee as ts.Expression);
-      const symbol = this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e);
-      for (const d of ts.declarationsOf(symbol)) {
-        const rel = this.ctx.excludedRelativeByFileName.get(normalizeFileName(d.getSourceFile().fileName));
-        if (rel !== undefined) return rel;
-      }
-      return undefined;
+      const decls = ts.declarationsOf(this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e));
+      return this.excludedFileAmong([...decls, ...this.lazyDeclarations(decls)]);
     } catch {
       return undefined;
     }
   }
 
+  private excludedFileAmong(decls: readonly ts.Declaration[]): string | undefined {
+    for (const d of decls) {
+      const rel = this.ctx.excludedRelativeByFileName.get(normalizeFileName(d.getSourceFile().fileName));
+      if (rel !== undefined) return rel;
+    }
+    return undefined;
+  }
+
+  /** ルートの定義の `lazy: () => import("./Users")` が描く部品（モジュールの Component か、`{ Component: m.Users }` で選んだもの）。 */
+  resolveRouteLazy(loader: ts.Expression): { unit?: Unit; excludedFile?: string } {
+    const decls = this.importedDeclarations(loader, "Component");
+    const r = decls.length > 0 ? this.fromDeclarations(decls, "JSX") : undefined;
+    if (r?.kind === "UNIT") return { unit: r.unit };
+    const excludedFile = this.excludedFileAmong(decls);
+    return excludedFile === undefined ? {} : { excludedFile };
+  }
+
   /**
-   * `lazy(() => import("./x"))` の import() が読む単位。モジュールの既定のエクスポートか、
-   * `.then((m) => ({ default: m.Page }))` で選んだもの。
+   * `const Page = lazy(() => import("./Page"))` の Page の宣言から、読み込む部品の宣言へ。`{ Page: lazy(…) }` のプロパティも同じ。
+   * lazy を包んだ自前の関数（再読み込みを足したものなど）もあるので、関数の名前は問わず、import() をする関数を渡していることで見分ける。
    */
-  resolveLazyImport(lazyCall: ts.CallExpression): Unit | undefined {
-    let picked: ts.Expression | undefined;
-    let specifier: ts.Expression | undefined;
+  private lazyDeclarations(decls: readonly ts.Declaration[]): readonly ts.Declaration[] {
+    const [d, ...rest] = decls;
+    if (!d || rest.length > 0 || !(ts.isVariableDeclaration(d) || ts.isPropertyAssignment(d)) || !d.initializer) return [];
+    if (!this.isTargetSourceFile(d.getSourceFile())) return [];
+    let found = this.lazyByDeclaration.get(d);
+    if (!found) this.lazyByDeclaration.set(d, (found = loadersIn(d.initializer).flatMap((l) => this.importedDeclarations(l, "default"))));
+    return found;
+  }
+
+  /** loader の中の import() が読むモジュールの、exportName のエクスポートの宣言。`{ default: m.Page }` のように選んでいれば、選んだものの宣言。 */
+  private importedDeclarations(loader: ts.Node, exportName: string): ts.Declaration[] {
+    const specifiers: ts.Expression[] = [];
+    const picked: (ts.Expression | ts.ShorthandPropertyAssignment)[] = [];
     const visit = (n: ts.Node): void => {
-      if (ts.isPropertyAssignment(n) && ts.isIdentifier(n.name) && n.name.text === "default") picked ??= n.initializer;
-      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) specifier ??= n.arguments[0];
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments[0]) specifiers.push(n.arguments[0]);
+      if ((ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) && (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name)) && n.name.text === exportName) {
+        picked.push(ts.isPropertyAssignment(n) ? stripParens(n.initializer) : n);
+      }
       n.forEachChild(visit);
     };
-    lazyCall.forEachChild(visit);
-    if (picked) return this.resolveReference(picked);
-    if (!specifier) return undefined;
+    visit(loader);
+    const exported = (name: string): ts.Declaration[] =>
+      specifiers.flatMap((specifier) => {
+        const module = this.ctx.checker.getSymbolAtLocation(specifier);
+        let s = module && [...this.ctx.checker.getExportsOfModule(module)].find((x) => x.name === name);
+        if (s && (s.flags & ts.SymbolFlags.Alias) !== 0) s = this.ctx.checker.getAliasedSymbol(s);
+        return ts.declarationsOf(s);
+      });
     try {
-      const module = this.ctx.checker.getSymbolAtLocation(specifier);
-      let symbol = module && [...this.ctx.checker.getExportsOfModule(module)].find((s) => s.name === "default");
-      if (symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = this.ctx.checker.getAliasedSymbol(symbol);
-      const decls = ts.declarationsOf(symbol);
-      const r = decls.length > 0 ? this.fromDeclarations(decls, "JSX") : undefined;
-      return r?.kind === "UNIT" ? r.unit : undefined;
+      if (specifiers.length === 0) return [];
+      if (picked.length === 0) return exported(exportName);
+      return picked.flatMap((p) => {
+        const symbol = ts.isShorthandPropertyAssignment(p)
+          ? this.ctx.checker.getShorthandAssignmentValueSymbol(p)
+          : ts.isIdentifier(p) || ts.isPropertyAccessExpression(p)
+            ? this.symbolAt(ts.isPropertyAccessExpression(p) ? p.name : p)
+            : undefined;
+        const decls = ts.declarationsOf(symbol);
+        const [d] = decls;
+        // `({ Page }) => ({ default: Page })` のように、モジュールを分割代入で受けたもの。
+        if (d && ts.isBindingElement(d)) {
+          const name = d.propertyName ?? d.name;
+          return name && ts.isIdentifier(name) ? exported(name.text) : [];
+        }
+        return decls;
+      });
     } catch {
-      return undefined;
+      return [];
     }
   }
 
@@ -659,7 +713,10 @@ export class Resolver {
       const decls = ts.declarationsOf(this.throughObjectLiteral(this.symbolAt(ts.isPropertyAccessExpression(e) ? e.name : e)));
       if (decls.length === 0) return undefined;
       const r = this.fromDeclarations(decls, "CALL");
-      return r.kind === "UNIT" ? r.unit : undefined;
+      if (r.kind === "UNIT") return r.unit;
+      const lazy = this.lazyDeclarations(decls);
+      const loaded = lazy.length > 0 ? this.fromDeclarations(lazy, "JSX") : undefined;
+      return loaded?.kind === "UNIT" ? loaded.unit : undefined;
     } catch {
       return undefined;
     }
